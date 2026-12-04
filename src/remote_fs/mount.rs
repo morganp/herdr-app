@@ -101,6 +101,27 @@ pub fn mount(dir: &Path, socket: &Path) -> Result<(), String> {
     if done.ok { Ok(()) } else { Err(format!("mount_nfs failed: {}", done.stderr)) }
 }
 
+/// Whether `dir` is a mount point, without touching `dir` itself (a hung NFS mount blocks
+/// `canonicalize`): only its parent is resolved.
+fn is_mounted_untouched(dir: &Path) -> bool {
+    let real = match (dir.parent().and_then(|p| p.canonicalize().ok()), dir.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => dir.to_path_buf(),
+    };
+    list().iter().any(|e| e.path == dir || e.path == real)
+}
+
+/// For a mount that stopped answering: `umount -f` (a plain `umount` waits for the busy mount).
+/// `dir` must be one of our mount points (callers check). Touches nothing inside `dir`.
+pub fn force_unmount(dir: &Path) -> Result<(), String> {
+    if !is_mounted_untouched(dir) {
+        return Ok(());
+    }
+    let dir_s = dir.to_str().ok_or("the mount path is not UTF-8")?;
+    let done = run(UMOUNT, &["-f", dir_s], COMMAND_TIMEOUT)?;
+    if is_mounted_untouched(dir) { Err(format!("umount -f failed: {}", done.stderr)) } else { Ok(()) }
+}
+
 /// A `sockaddr_un` holds 103 bytes of path, and the path travels inside a comma separated
 /// option and a `<...>:/` specification.
 pub fn socket_path_fits(path: &Path) -> bool {

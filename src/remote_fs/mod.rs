@@ -20,6 +20,7 @@
 mod access;
 mod backend;
 mod backoff;
+mod health;
 #[cfg(test)]
 mod fake;
 mod inodes;
@@ -69,8 +70,90 @@ struct Active {
     secret_path: PathBuf,
     mounted: AtomicBool,
     restart: Notify,
+    /// Listener (re)binds done by `serve`; a recovery step waits for this to move.
+    restarts: std::sync::atomic::AtomicU64,
     server: Mutex<Option<tokio::task::JoinHandle<()>>>,
     since: Instant,
+    fs: nfs::RemoteNfs,
+    access: Arc<access::Access>,
+    /// What `remote.status` shows as `health`.
+    health: health::Cell,
+    probe: health::StatProbe,
+    monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// The mounted machine as the health loop sees it.
+struct MountEnv {
+    entry: Arc<Entry>,
+    active: Arc<Active>,
+}
+
+impl MountEnv {
+    /// Restarts the listener and waits until it is bound again.
+    async fn restart_listener(&self) -> Result<(), String> {
+        let before = self.active.restarts.load(Ordering::SeqCst);
+        self.active.restart.notify_one();
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.active.restarts.load(Ordering::SeqCst) == before {
+            if Instant::now() > until {
+                return Err("the listener did not come back".into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl health::Env for MountEnv {
+    fn mounted(&self) -> bool {
+        self.active.mounted.load(Ordering::SeqCst) && !self.active.sup.is_stopped()
+    }
+
+    async fn server(&self) -> health::Server {
+        if !matches!(self.active.sup.status().state, state::State::Connected) {
+            return health::Server::Reconnecting;
+        }
+        match tokio::time::timeout(health::SERVER_CHECK_TIMEOUT, self.active.fs.self_check()).await {
+            Ok(Ok(())) => health::Server::Healthy,
+            _ => health::Server::Unhealthy,
+        }
+    }
+
+    async fn probe(&self) -> health::Probe {
+        self.active.probe.run().await
+    }
+
+    async fn act(&self, step: health::Step) -> Result<(), String> {
+        let a = &self.active;
+        match step {
+            health::Step::RestartListener => {
+                a.fs.release_wedge(nfs::WEDGE_UNTIL_RESTART);
+                self.restart_listener().await
+            }
+            health::Step::Remount => {
+                // Serialized with mount and unmount commands. Only our own private path is touched.
+                let _gate = self.entry.gate.lock().await;
+                if !a.mounted.load(Ordering::SeqCst) {
+                    return Err("no longer mounted".into());
+                }
+                let dir = a.dir.clone();
+                tokio::task::spawn_blocking(move || mount::force_unmount(&dir)).await.map_err(|e| e.to_string())??;
+                a.fs.clear_wedge();
+                // Fresh listener (its connections end), then one armed MOUNT for the kernel.
+                self.restart_listener().await?;
+                a.access.arm_mount();
+                let (dir, socket) = (a.dir.clone(), a.socket.clone());
+                let made = tokio::task::spawn_blocking(move || mount::mount(&dir, &socket)).await.map_err(|e| e.to_string());
+                a.access.disarm_mount();
+                if let Err(e) = made.and_then(|r| r) {
+                    a.mounted.store(false, Ordering::SeqCst);
+                    return Err(e);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -213,8 +296,14 @@ impl RemoteFiles {
             secret_path,
             mounted: AtomicBool::new(false),
             restart: Notify::new(),
+            restarts: std::sync::atomic::AtomicU64::new(0),
             server: Mutex::new(None),
             since: Instant::now(),
+            fs: fs.clone(),
+            access: access.clone(),
+            health: Arc::default(),
+            probe: health::StatProbe::new(dir.clone(), health::PROBE_TIMEOUT),
+            monitor: Mutex::new(None),
         });
         *active.server.lock().unwrap() = Some(tokio::spawn(serve(active.clone(), listener, fs, access.clone())));
         *entry.active.lock().unwrap() = Some(active.clone());
@@ -230,6 +319,9 @@ impl RemoteFiles {
             return Err(e);
         }
         active.mounted.store(true, Ordering::SeqCst);
+        let env = MountEnv { entry: entry.clone(), active: active.clone() };
+        let report = active.health.clone();
+        *active.monitor.lock().unwrap() = Some(tokio::spawn(async move { health::run(&env, health::Config::DEFAULT, report).await }));
         tracing::info!("remote files: {} mounted at {} (socket {})", machine.name, dir.display(), socket.display());
         Ok(dir)
     }
@@ -242,6 +334,9 @@ impl RemoteFiles {
         }
         active.mounted.store(false, Ordering::SeqCst);
         active.sup.stop();
+        if let Some(task) = active.monitor.lock().unwrap().take() {
+            task.abort();
+        }
         if let Some(task) = active.server.lock().unwrap().take() {
             task.abort();
         }
@@ -307,6 +402,8 @@ impl RemoteFiles {
                     "path": a.dir,
                     "socket": a.socket,
                     "up_secs": a.since.elapsed().as_secs(),
+                    "health": if a.mounted.load(Ordering::SeqCst) { json!(a.health.lock().unwrap().health.name()) } else { Value::Null },
+                    "health_detail": health_json(&a),
                     "bytes": { "read": read, "written": written, "wire_rx": rx, "wire_tx": tx },
                 })
             })
@@ -330,12 +427,57 @@ impl RemoteFiles {
         active.map(|a| a.restart.notify_one()).is_some()
     }
 
+    /// Test hook for the health check (`examples/remote_fs_check.rs`): from now on every call from
+    /// the kernel stalls, as if the server task were stuck. `until_remount` makes a listener restart
+    /// not enough. Ended by the recovery step, or by `clear_wedge`.
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn inject_wedge(&self, machine_id: &str, until_remount: bool) -> bool {
+        let active = self.entries.lock().unwrap().get(machine_id).and_then(|e| e.active.lock().unwrap().clone());
+        active.map(|a| a.fs.set_wedge(if until_remount { nfs::WEDGE_UNTIL_REMOUNT } else { nfs::WEDGE_UNTIL_RESTART })).is_some()
+    }
+
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn clear_wedge(&self, machine_id: &str) {
+        let active = self.entries.lock().unwrap().get(machine_id).and_then(|e| e.active.lock().unwrap().clone());
+        if let Some(a) = active {
+            a.fs.clear_wedge();
+        }
+    }
+
     /// The listener socket of a machine (`examples/remote_fs_check.rs` uses it).
     #[allow(dead_code)]
     pub fn socket(&self, machine_id: &str) -> Option<PathBuf> {
         let active = self.entries.lock().unwrap().get(machine_id).and_then(|e| e.active.lock().unwrap().clone());
         active.map(|a| a.socket.clone())
     }
+}
+
+fn health_json(a: &Active) -> Value {
+    let r = a.health.lock().unwrap().clone();
+    let ago = |t: std::time::SystemTime| t.elapsed().map_or(0, |d| d.as_millis() as u64);
+    let probe = r.last_probe.as_ref().map(|(at, p)| {
+        let result = match p {
+            health::Probe::Ok(_) => "ok".to_string(),
+            health::Probe::Timeout => "timeout".to_string(),
+            health::Probe::Error(e) => format!("error: {e}"),
+        };
+        json!({ "ago_ms": ago(*at), "result": result })
+    });
+    json!({
+        "reason": r.reason,
+        "server": r.server.map(|s| match s { health::Server::Healthy => "healthy", health::Server::Reconnecting => "reconnecting", health::Server::Unhealthy => "unhealthy" }),
+        "last_probe": probe,
+        "last_latency_ms": r.last_latency.map(|d| d.as_secs_f64() * 1000.0),
+        "last_action": r.last_action.as_ref().map(|(at, step, result)| json!({ "action": step.name(), "result": result, "ago_ms": ago(*at) })),
+        "recoveries": r.recoveries,
+        "probes": r.probes,
+        "bad_probes": r.bad_probes,
+        "probe_lookups_served": a.fs.probes_served(),
+        "probe_children_killed": a.probe.killed.load(Ordering::Relaxed),
+        "probe_children_stuck": a.probe.stuck(),
+    })
 }
 
 /// `remote` below `root`, as a relative path with no `..`.
@@ -372,6 +514,7 @@ async fn serve(active: Arc<Active>, mut listener: NFSUnixListener<nfs::RemoteNfs
             _ = active.restart.notified() => tracing::info!("remote files: restarting the NFS listener"),
         }
         drop(listener);
+        fs.release_wedge(nfs::WEDGE_UNTIL_RESTART);
         let mut again = None;
         for _ in 0..REBIND_TRIES {
             match bind(&active.socket, &fs, &access) {
@@ -384,7 +527,10 @@ async fn serve(active: Arc<Active>, mut listener: NFSUnixListener<nfs::RemoteNfs
             tokio::time::sleep(REBIND_EVERY).await;
         }
         listener = match again {
-            Some(l) => l,
+            Some(l) => {
+                active.restarts.fetch_add(1, Ordering::SeqCst);
+                l
+            }
             None => {
                 tracing::error!("remote files: {} lost its socket", active.machine.name);
                 active.mounted.store(false, Ordering::SeqCst);

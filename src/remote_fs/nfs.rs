@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use nfsserve::nfs::*;
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,7 +45,17 @@ pub struct RemoteNfs {
     gid: u32,
     attrs: Arc<Mutex<HashMap<u64, (Instant, fattr3)>>>,
     listing: Arc<Mutex<Listing>>,
+    /// Test hook: while not `WEDGE_NONE`, every call from the kernel stalls (a stuck server task).
+    wedge: Arc<AtomicU8>,
+    /// Health probe lookups answered (see `health::PROBE_NAME_PREFIX`).
+    probes: Arc<AtomicU64>,
 }
+
+pub const WEDGE_NONE: u8 = 0;
+/// Calls stall until the listener is restarted.
+pub const WEDGE_UNTIL_RESTART: u8 = 1;
+/// Calls stall until the mount is made again (a restart does not help).
+pub const WEDGE_UNTIL_REMOUNT: u8 = 2;
 
 fn now_secs() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
@@ -88,7 +99,7 @@ impl RemoteNfs {
     pub fn new(sup: Arc<Supervisor>, ids: Arc<inodes::Inodes>) -> RemoteNfs {
         // SAFETY: getuid and getgid cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        RemoteNfs { sup, ids, uid, gid, attrs: Arc::default(), listing: Arc::default() }
+        RemoteNfs { sup, ids, uid, gid, attrs: Arc::default(), listing: Arc::default(), wedge: Arc::default(), probes: Arc::default() }
     }
 
     fn fattr(&self, id: u64, a: &Attr) -> fattr3 {
@@ -161,6 +172,39 @@ impl RemoteNfs {
         Ok(list)
     }
 
+    /// Holds a call from the kernel while the test hook says the server is stuck.
+    async fn gate(&self) {
+        while self.wedge.load(Ordering::Relaxed) != WEDGE_NONE {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    pub fn set_wedge(&self, kind: u8) {
+        self.wedge.store(kind, Ordering::Relaxed);
+    }
+
+    /// Ends a wedge of kind `kind` (a restart ends the first kind, a remount both).
+    pub fn release_wedge(&self, kind: u8) {
+        let _ = self.wedge.compare_exchange(kind, WEDGE_NONE, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    pub fn clear_wedge(&self) {
+        self.wedge.store(WEDGE_NONE, Ordering::Relaxed);
+    }
+
+    /// How many health probe lookups the server has answered.
+    pub fn probes_served(&self) -> u64 {
+        self.probes.load(Ordering::Relaxed)
+    }
+
+    /// The server side of the health check: a getattr of the root through the code the NFS
+    /// layer uses (supervisor, backend), without the kernel and without the attribute cache.
+    pub async fn self_check(&self) -> Result<(), String> {
+        self.forget(ROOT);
+        let root = self.ids.root().to_string();
+        self.stat(ROOT, &root).await.map(|_| ()).map_err(|e| format!("{e:?}"))
+    }
+
     fn after_change(&self, ids: &[u64]) {
         for id in ids {
             self.forget(*id);
@@ -193,6 +237,12 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn lookup(&self, dirid: fileid3, name: &filename3) -> Result<fileid3, nfsstat3> {
+        self.gate().await;
+        if dirid == ROOT && name.starts_with(super::health::PROBE_NAME_PREFIX.as_bytes()) {
+            // The health probe's name: never exists, answered here without the machine.
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            return Err(nfsstat3::NFS3ERR_NOENT);
+        }
         let dir = self.path(dirid)?;
         let raw: &[u8] = name;
         let path = if raw == b"." {
@@ -208,6 +258,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
+        self.gate().await;
         if let Some((at, f)) = self.attrs.lock().unwrap().get(&id)
             && at.elapsed() < ATTR_TTL
         {
@@ -218,6 +269,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn setattr(&self, id: fileid3, s: sattr3) -> Result<fattr3, nfsstat3> {
+        self.gate().await;
         let path = self.path(id)?;
         let now = now_secs();
         let set = SetAttr {
@@ -244,12 +296,14 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn read(&self, id: fileid3, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
+        self.gate().await;
         let path = self.path(id)?;
         let path = &path;
         self.sup.run(Idem::Repeat, |b| async move { b.read(path, offset, count).await }).await.map_err(Self::stale)
     }
 
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
+        self.gate().await;
         let path = self.path(id)?;
         let p = &path;
         // At an offset, so running it again after a reconnect leaves the same file.
@@ -269,6 +323,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn create(&self, dirid: fileid3, name: &filename3, attr: sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
+        self.gate().await;
         let path = join(&self.path(dirid)?, new_name_of(name)?);
         let mode = if let set_mode3::mode(m) = attr.mode { m & 0o7777 } else { 0o644 };
         let p = &path;
@@ -280,6 +335,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn create_exclusive(&self, dirid: fileid3, name: &filename3) -> Result<fileid3, nfsstat3> {
+        self.gate().await;
         let path = join(&self.path(dirid)?, new_name_of(name)?);
         let p = &path;
         self.sup.run(Idem::Once, |b| async move { b.create(p, 0o644, true).await }).await.map_err(status)?;
@@ -289,6 +345,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn mkdir(&self, dirid: fileid3, name: &filename3) -> Result<(fileid3, fattr3), nfsstat3> {
+        self.gate().await;
         let path = join(&self.path(dirid)?, new_name_of(name)?);
         let p = &path;
         self.sup.run(Idem::Once, |b| async move { b.mkdir(p, 0o755).await }).await.map_err(status)?;
@@ -299,6 +356,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn remove(&self, dirid: fileid3, name: &filename3) -> Result<(), nfsstat3> {
+        self.gate().await;
         let path = join(&self.path(dirid)?, name_of(name)?);
         let p = &path;
         self.sup.run(Idem::Once, |b| async move { b.remove(p).await }).await.map_err(status)?;
@@ -308,6 +366,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn rename(&self, from_dir: fileid3, from: &filename3, to_dir: fileid3, to: &filename3) -> Result<(), nfsstat3> {
+        self.gate().await;
         let moves_appledouble = is_appledouble(name_of(from)?);
         let from = join(&self.path(from_dir)?, name_of(from)?);
         // An existing `._x` may still be moved; nothing new of that name is made.
@@ -328,6 +387,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn readdir(&self, dirid: fileid3, start_after: fileid3, max: usize) -> Result<ReadDirResult, nfsstat3> {
+        self.gate().await;
         let dir = self.path(dirid)?;
         let all = self.entries(&dir).await.map_err(Self::stale)?;
         let ids: Vec<u64> = all.iter().map(|(name, _)| self.ids.id_for(&join(&dir, name))).collect();
@@ -354,6 +414,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn symlink(&self, dirid: fileid3, name: &filename3, target: &nfspath3, _attr: &sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
+        self.gate().await;
         let path = join(&self.path(dirid)?, new_name_of(name)?);
         let target = std::str::from_utf8(target).map_err(|_| nfsstat3::NFS3ERR_INVAL)?.to_string();
         let (p, t) = (&path, &target);
@@ -365,6 +426,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
+        self.gate().await;
         let path = self.path(id)?;
         let p = &path;
         let target = self.sup.run(Idem::Repeat, |b| async move { b.readlink(p).await }).await.map_err(Self::stale)?;
