@@ -15,6 +15,8 @@ pub struct RPCContext {
     pub mount_signal: Option<mpsc::Sender<bool>>,
     pub export_name: Arc<String>,
     pub transaction_tracker: Arc<TransactionTracker>,
+    // HERDR: who may call what.
+    pub guard: Option<Arc<dyn crate::guard::Guard>>,
 }
 
 impl fmt::Debug for RPCContext {

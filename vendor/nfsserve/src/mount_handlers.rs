@@ -85,6 +85,13 @@ pub async fn mountproc3_mnt(
     path.deserialize(input)?;
     let utf8path = std::str::from_utf8(&path).unwrap_or_default();
     debug!("mountproc3_mnt({:?},{:?}) ", xid, utf8path);
+    // HERDR: the guard decides who may mount what (and how often).
+    if matches!(&context.guard, Some(guard) if !guard.allow_mount(&path)) {
+        debug!("{:?} --> MNT3ERR_ACCES (guard)", xid);
+        make_success_reply(xid).serialize(output)?;
+        mountstat3::MNT3ERR_ACCES.serialize(output)?;
+        return Ok(());
+    }
     let path = if let Some(path) = utf8path.strip_prefix(context.export_name.as_str()) {
         let path = path.trim_start_matches('/').trim_end_matches('/').trim().as_bytes();
         let mut new_path = Vec::with_capacity(path.len() + 1);

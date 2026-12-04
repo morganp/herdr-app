@@ -19,5 +19,9 @@ mod nfs_handlers;
 pub mod fs_util;
 
 pub mod tcp;
+// HERDR: guard and unix socket listener.
+pub mod guard;
+#[cfg(unix)]
+pub mod unix;
 mod transaction_tracker;
 pub mod vfs;

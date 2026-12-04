@@ -37,6 +37,19 @@ async fn handle_rpc(
             return Ok(true);
         }
 
+        // HERDR: refuse callers the guard does not allow (NULL procedures stay open).
+        if let (Some(guard), true) = (&context.guard, call.proc != 0) {
+            let uid = match call.cred.flavor {
+                auth_flavor::AUTH_UNIX => Some(context.auth.uid()),
+                _ => None,
+            };
+            if !guard.allow_call(call.prog, call.proc, uid) {
+                debug!("Guard refused program {} procedure {} uid {:?}", call.prog, call.proc, uid);
+                auth_denied_reply(xid).serialize(output)?;
+                return Ok(true);
+            }
+        }
+
         if context.transaction_tracker.is_retransmission(xid, &context.client_addr) {
             // This is a retransmission
             // Drop the message and return
@@ -105,7 +118,8 @@ async fn read_fragment(socket: &mut DuplexStream, append_to: &mut Vec<u8>) -> Re
     Ok(is_last)
 }
 
-pub async fn write_fragment(socket: &mut tokio::net::TcpStream, buf: &[u8]) -> Result<(), anyhow::Error> {
+// HERDR: generic over the stream (unix sockets).
+pub async fn write_fragment<W: tokio::io::AsyncWrite + Unpin>(socket: &mut W, buf: &[u8]) -> Result<(), anyhow::Error> {
     // TODO: split into many fragments
     assert!(buf.len() < (1 << 31));
     // set the last flag

@@ -110,6 +110,13 @@ pub struct auth_unix {
 }
 xdr_struct!(auth_unix, stamp, machinename, uid, gid, gids);
 
+impl auth_unix {
+    // HERDR: the uid the caller claims.
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+}
+
 ///Provisions for authentication of caller to service and vice-versa are
 ///provided as a part of the RPC protocol.  The call message has two
 ///authentication fields, the credentials and verifier.  The reply
@@ -495,6 +502,15 @@ pub fn garbage_args_reply_message(xid: u32) -> rpc_msg {
 
 pub fn rpc_vers_mismatch(xid: u32) -> rpc_msg {
     let reply = reply_body::MSG_DENIED(rejected_reply::RPC_MISMATCH(mismatch_info::default()));
+    rpc_msg {
+        xid,
+        body: rpc_body::REPLY(reply),
+    }
+}
+
+// HERDR: the call is refused for security reasons.
+pub fn auth_denied_reply(xid: u32) -> rpc_msg {
+    let reply = reply_body::MSG_DENIED(rejected_reply::AUTH_ERROR(auth_stat::AUTH_TOOWEAK));
     rpc_msg {
         xid,
         body: rpc_body::REPLY(reply),

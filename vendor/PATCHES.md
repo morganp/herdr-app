@@ -29,6 +29,7 @@ To upgrade a crate later, import the new pristine tarball and replay only the `f
 | `xim-ctext` | `vendor/xim-ctext` | `0.3.0` | 1 | Kept untouched (`zed-xim 0.4.0-zed` still pins `0.3.0`) |
 | `gpui-base` | `vendor/gpui-kit/crates/base` | `832cfdc0` (v0.11.0+) | 27 | Updated `1ccf011 -> 832cfdc0` (B1, B6, B7 dropped; B5 literal HTML; B13–B28, B30 preserve master input, focus, scroll, selection, slider, scrollbar, tab-stop, backspace, and caret behavior; B31 replaces `instant`; tested on Linux via `just test-base`) |
 | `gpui-fps` | `vendor/gpui-kit/crates/fps` | `832cfdc0` (v0.11.0+) | 0 | Updated `1ccf011 -> 832cfdc0` (pristine upstream, 0 patches) |
+| `nfsserve` | `vendor/nfsserve` | `0.11.0` | 1 | Added for remote files: unix socket listener and a `Guard` hook (N1); upstream has neither |
 | `taffy` | *(deleted)* | `0.15.x` (crates.io) | 0 | Dropped — fix is upstream in `taffy 0.15.0` (used by `gpui-pre 0.3.14`) |
 
 ---
@@ -222,6 +223,16 @@ Base import commit: `chore(vendor): import gpui-kit base and fps at 832cfdc0`
 
 - **0 downstream patches** (pristine upstream at `832cfdc0`; all 37 unit tests pass against `gpui-pre =0.3.14`).
 - Can optionally be unvendored in a future cleanup and depended on directly from crates.io (`gpui-fps = "0.11.0"`).
+
+---
+
+## 10. `nfsserve` (`vendor/nfsserve`, base `0.11.0`)
+
+Pristine import commit: `chore(vendor): import nfsserve 0.11.0`
+
+| ID | Commit | What | Why | Upstream status (`0.11.0`) | How it is tested | Delete when |
+| --- | --- | --- | --- | --- | --- | --- |
+| N1 | `fix(vendor): serve nfs on a unix socket and let a guard refuse callers` | New `unix.rs` (`NFSUnixListener`: binds a socket file, asks the `Guard` about each peer's uid and pid before reading a byte) and `guard.rs` (`Guard`: accept, per call, per MOUNT). `process_socket` and `write_fragment` are generic over the stream. The RPC layer answers `AUTH_ERROR` to a call the guard refuses, MOUNT MNT answers `MNT3ERR_ACCES`. The TCP listener is unchanged (no guard). | Upstream serves any TCP peer on loopback with no way to learn who it is; the unix socket and the guard close that for the remote files mount (`docs/remote-files.md`, "Threat model"). | **Missing**. | `cargo test --features remote-files --bin herdr-app remote_` (guard policy with fakes), `scripts/remote_fs_attack.py` against a live mount. | Upstream offers an accept hook, peer credentials and a unix transport. |
 
 ---
 
