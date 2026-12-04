@@ -166,6 +166,29 @@ HERDR_FEATURES=browser just install     # the same build, installed as Herdr.app
 `HERDR_FEATURES` is passed to `cargo build --features` by the macOS installer and `scripts/package`; leave it unset for the usual build.
 Open a page with `herdr-app do browser.open --url example.com`, or see the browser commands in the [command reference](docs/commands.md) and the mod guide.
 
+### Remote files (macOS)
+
+Files on a saved machine (`hc machine ls`) can be reached by native Mac apps as ordinary paths, with no visible mount and no whole-file copies: only the bytes an app touches cross the network, so a multi-GB file opens and saves in place. It is built with the `remote-files` Cargo feature, off by default and macOS only, so releases do not include it. It needs nothing on the machine except OpenSSH's `sftp-server` (any normal ssh server has it) and key login without prompts.
+
+Build and install it the same way as browser panes (Zig 0.16.0, see above):
+
+```sh
+HERDR_FEATURES=remote-files just install            # or HERDR_FEATURES=browser,remote-files
+```
+
+Use it from the command line or a mod:
+
+```sh
+herdr-app do remote.mount --machine pve              # mounts privately, returns the root path
+herdr-app do remote.path --machine pve --path /home/me/report.pdf   # the local path of that file: hand it to any app (`open`, an editor)
+herdr-app do remote.status                           # state, health, bytes moved
+herdr-app do remote.unmount --machine pve
+```
+
+The mount is hidden (not in Finder or /Volumes) under `<app home>/remote/<machine>/`, is made on first use, and goes away on `remote.unmount`, when the machine is removed and when Herdr quits. A mount that takes a few seconds answers "still connecting"; call again. Editors can save normally (write a temp file and rename over the original works). A mount that hangs is detected and recovered by itself; `remote.status` shows `health`.
+
+Limits: extended attributes (tags, quarantine) are not kept on remote files, an absolute symlink resolves on the Mac, not on the machine, and a file replaced while another app has it open gives that app stale data. Design, security model and measurements are in [docs/remote-files.md](docs/remote-files.md); the commands are in the [command reference](docs/commands.md).
+
 Documentation checks also need [Bun](https://bun.sh): `just docs-check` checks generated pages and CLI examples; `just docs-generate` refreshes the reference pages.
 
 To compare drawing changes on Windows, Linux or macOS, run the same fixed workloads against each build:

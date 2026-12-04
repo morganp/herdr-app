@@ -69,6 +69,7 @@ Key policy (macOS defaults):
 - [ ] Decide: `RENAME_SWAP`/`RENAME_EXCL`/`exchangedata` are `ENOTSUP` over NFSv3; apps fall back, nothing to do unless one misbehaves
 - [ ] An fd held on a file that a rename replaced reads cached pages and loses writes (SFTP has no inode); document in the UI if it matters
 - [ ] Run the health and save scripts against a second machine and a non-OpenSSH sftp server (the no-extension path is unit-tested only)
+- [ ] Files pane: right click a remote file for "Open with" (native app picker) or a default open, using `remote.path` (asked for by the user; not started)
 - [ ] UI, `open` integration, caching policy tuning, locking, extended attributes, hard links, remote change notifications
 - [ ] Idea: Tailscale built into the app (reach machines without a system VPN or ssh config). We did it before for an iOS terminal: `~/Library/Mobile Documents/com~apple~CloudDocs/Documents (home)/Code/apple_tailscale_ssh_terminal` (Shellscale; see its CLAUDE.md and README). Not started; needs a design pass and Can's OK (AGENTS.md "ask Can").
 
