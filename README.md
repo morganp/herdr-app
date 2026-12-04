@@ -8,6 +8,7 @@ Herdr is a desktop app for terminals and coding agents. Keep work in spaces, see
 >
 > ```sh
 > brew uninstall --cask herdr-app            # if the official app is installed; your settings stay
+> brew tap morganp/tools && brew trust morganp/tools   # once: Homebrew only loads casks from trusted taps
 > brew install --cask morganp/tools/herdr-app-browser
 > ```
 >
