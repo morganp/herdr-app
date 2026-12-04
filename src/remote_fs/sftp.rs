@@ -476,7 +476,10 @@ impl Backend for SftpBackend {
     }
 
     async fn symlink(&self, path: &str, target: &str) -> Res<()> {
-        self.sftp.symlink(path, target).await.map_err(map_err).map(|_| ())
+        // OpenSSH's sftp-server reads the target first and the link path second, the reverse of
+        // the draft (and of this crate's field names): `symlink(oldpath, newpath)`. The crate
+        // sends its first argument first, so the target goes there. Checked against OpenSSH 10.0.
+        self.sftp.symlink(target, path).await.map_err(map_err).map(|_| ())
     }
 
     async fn readlink(&self, path: &str) -> Res<String> {
