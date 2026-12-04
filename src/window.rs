@@ -5369,7 +5369,6 @@ impl AppWindow {
         if resizable {
             let container = n.id.clone();
             let hit = HANDLE.max(width);
-            let tracks_drag_color = n.divider.as_ref().is_some_and(|d| d.hover.is_some() || d.active.is_some());
             let handle = div()
                 .absolute()
                 .when(row, |d| d.top_0().bottom_0().left(px((width - hit) / 2.0)).w(px(hit)).cursor_col_resize())
@@ -5379,9 +5378,8 @@ impl AppWindow {
                         && this.require_document(space.machine.as_deref()).is_err() { return; }
                     this.drag = Some(Drag { container: container.clone(), index, axis });
                     cx.stop_propagation();
-                    if tracks_drag_color {
-                        cx.notify();
-                    }
+                    // Renders the tracker that follows the drag over native views.
+                    cx.notify();
                 }));
             if let Some(key) = hover_key {
                 let epoch = self.divider_hover_epoch;
@@ -5405,6 +5403,42 @@ impl AppWindow {
             }
         }
         sep.into_any_element()
+    }
+
+    /// While a divider is pressed: follows the pointer anywhere in the window.
+    /// A native view (a browser pane) blocks mouse input to the elements behind
+    /// it, so the root's own `on_mouse_move` never fires over the page and a drag
+    /// toward it could not shrink the pane. Window-level capture listeners
+    /// see every move regardless.
+    fn divider_tracker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.drag.as_ref()?;
+        let this = cx.entity().downgrade();
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let t = this.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            let _ = t.update(cx, |this, cx| {
+                                if this.drag.is_none() {
+                                    return;
+                                }
+                                if ev.pressed_button != Some(MouseButton::Left) {
+                                    this.finish_divider_drag(window, cx);
+                                    return;
+                                }
+                                this.drag_to(ev.position);
+                                cx.notify();
+                            });
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full()
+            .into_any_element(),
+        )
     }
 
     fn finish_divider_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6400,6 +6434,7 @@ impl Render for AppWindow {
         self.divider_hover.retain(|key| rendered_dividers.contains(key));
         let tracker = self.float_tracker(cx);
         let win_tracker = self.window_tracker(cx);
+        let divider_tracker = self.divider_tracker(cx);
         let pane_drag = self.pane_drag_layer(cx);
         div()
             .id("herdr")
@@ -6458,17 +6493,8 @@ impl Render for AppWindow {
                 }
             }))
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| this.pointer = ev.position))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| {
                 this.drag_window(ev, window);
-                if this.drag.is_none() {
-                    return;
-                }
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    this.finish_divider_drag(window, cx);
-                    return;
-                }
-                this.drag_to(ev.position);
-                cx.notify();
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, window, cx| {
                 this.drag_from = None;
@@ -6481,6 +6507,7 @@ impl Render for AppWindow {
             .children(overlays)
             .children(tracker)
             .children(win_tracker)
+            .children(divider_tracker)
             .child(pane_drag)
             .child(crate::bench::frame_end())
     }
