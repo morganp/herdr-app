@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/ghostty-sys", "crates/herdr-shell"]
-exclude = ["crates/herdr-shell/rquickjs-compat", "vendor/gpui-kit", "vendor/gpui-pre", "vendor/gpui-pre-wgpu", "vendor/gpui-pre-apple", "vendor/gpui-pre-linux", "vendor/gpui-pre-macos", "vendor/gpui-pre-windows", "vendor/quickjs-jit-runtime", "vendor/zed-xim", "vendor/xim-ctext"]
+exclude = ["crates/herdr-shell/rquickjs-compat", "vendor/gpui-kit", "vendor/gpui-pre", "vendor/gpui-pre-wgpu", "vendor/gpui-pre-apple", "vendor/gpui-pre-linux", "vendor/gpui-pre-macos", "vendor/gpui-pre-windows", "vendor/quickjs-jit-runtime", "vendor/zed-xim", "vendor/xim-ctext", "vendor/nfsserve"]
 resolver = "2"
 
 [workspace.package]
@@ -109,6 +109,8 @@ zed-xim = { path = "vendor/zed-xim" }
 xim-ctext = { path = "vendor/xim-ctext" }
 # Our copy: Windows completes dead keys through native text input (HERDR:).
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+# Our copy: serves NFS on a unix socket and can refuse callers (HERDR:).
+nfsserve = { path = "vendor/nfsserve" }
 
 # Our copy: the JIT copied all its call feedback on every refresh scan and
 # threw it away, ~40% of the main thread with a mod of many small
