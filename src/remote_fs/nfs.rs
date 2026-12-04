@@ -50,6 +50,20 @@ fn now_secs() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
 }
 
+/// The names the macOS kernel makes to keep extended attributes (and the provenance mark it adds to
+/// new files) on a filesystem that has none: `._name`, an AppleDouble file next to the file. The
+/// machine has no use for them and they would litter it, so they are not created: the xattr call
+/// gets "not supported", which apps treat as "this volume has no extended attributes".
+fn is_appledouble(name: &str) -> bool {
+    name.starts_with("._")
+}
+
+/// A name for something new (a file, directory, link, or the target of a rename).
+fn new_name_of(name: &filename3) -> Result<&str, nfsstat3> {
+    let name = name_of(name)?;
+    if is_appledouble(name) { Err(nfsstat3::NFS3ERR_NOTSUPP) } else { Ok(name) }
+}
+
 fn name_of(name: &filename3) -> Result<&str, nfsstat3> {
     let name = std::str::from_utf8(name).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
     if name.is_empty() || name.contains('/') || name.contains('\0') {
@@ -255,7 +269,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn create(&self, dirid: fileid3, name: &filename3, attr: sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
-        let path = join(&self.path(dirid)?, name_of(name)?);
+        let path = join(&self.path(dirid)?, new_name_of(name)?);
         let mode = if let set_mode3::mode(m) = attr.mode { m & 0o7777 } else { 0o644 };
         let p = &path;
         self.sup.run(Idem::Once, |b| async move { b.create(p, mode, false).await }).await.map_err(status)?;
@@ -266,7 +280,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn create_exclusive(&self, dirid: fileid3, name: &filename3) -> Result<fileid3, nfsstat3> {
-        let path = join(&self.path(dirid)?, name_of(name)?);
+        let path = join(&self.path(dirid)?, new_name_of(name)?);
         let p = &path;
         self.sup.run(Idem::Once, |b| async move { b.create(p, 0o644, true).await }).await.map_err(status)?;
         let id = self.ids.id_for(&path);
@@ -275,7 +289,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn mkdir(&self, dirid: fileid3, name: &filename3) -> Result<(fileid3, fattr3), nfsstat3> {
-        let path = join(&self.path(dirid)?, name_of(name)?);
+        let path = join(&self.path(dirid)?, new_name_of(name)?);
         let p = &path;
         self.sup.run(Idem::Once, |b| async move { b.mkdir(p, 0o755).await }).await.map_err(status)?;
         let id = self.ids.id_for(&path);
@@ -294,8 +308,10 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn rename(&self, from_dir: fileid3, from: &filename3, to_dir: fileid3, to: &filename3) -> Result<(), nfsstat3> {
+        let moves_appledouble = is_appledouble(name_of(from)?);
         let from = join(&self.path(from_dir)?, name_of(from)?);
-        let to = join(&self.path(to_dir)?, name_of(to)?);
+        // An existing `._x` may still be moved; nothing new of that name is made.
+        let to = join(&self.path(to_dir)?, if moves_appledouble { name_of(to)? } else { new_name_of(to)? });
         let (f, t) = (&from, &to);
         self.sup.run(Idem::Once, |b| async move { b.rename(f, t).await }).await.map_err(status)?;
         if from == to {
@@ -338,7 +354,7 @@ impl NFSFileSystem for RemoteNfs {
     }
 
     async fn symlink(&self, dirid: fileid3, name: &filename3, target: &nfspath3, _attr: &sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
-        let path = join(&self.path(dirid)?, name_of(name)?);
+        let path = join(&self.path(dirid)?, new_name_of(name)?);
         let target = std::str::from_utf8(target).map_err(|_| nfsstat3::NFS3ERR_INVAL)?.to_string();
         let (p, t) = (&path, &target);
         self.sup.run(Idem::Once, |b| async move { b.symlink(p, t).await }).await.map_err(status)?;
@@ -502,6 +518,23 @@ mod tests {
         // Into itself.
         assert!(matches!(nfs.rename(ROOT, &n("sub"), sub, &n("inside")).await, Err(nfsstat3::NFS3ERR_INVAL)));
         let _ = r;
+        sup.stop();
+    }
+
+    #[tokio::test]
+    async fn appledouble_files_are_not_created() {
+        let fs = FakeFs::new();
+        fs.put("/f", b"f");
+        let (_c, sup, nfs) = serve(&fs, None).await;
+        assert!(matches!(nfs.create(ROOT, &n("._f"), sattr3::default()).await, Err(nfsstat3::NFS3ERR_NOTSUPP)));
+        assert!(matches!(nfs.create_exclusive(ROOT, &n("._f")).await, Err(nfsstat3::NFS3ERR_NOTSUPP)));
+        assert!(matches!(nfs.mkdir(ROOT, &n("._d")).await, Err(nfsstat3::NFS3ERR_NOTSUPP)));
+        assert!(matches!(nfs.rename(ROOT, &n("f"), ROOT, &n("._g")).await, Err(nfsstat3::NFS3ERR_NOTSUPP)));
+        assert!(!fs.exists("/._f") && !fs.exists("/._g") && fs.exists("/f"));
+        // One that is already there is an ordinary file.
+        fs.put("/._old", b"x");
+        assert!(matches!(nfs.rename(ROOT, &n("._old"), ROOT, &n("._older")).await, Ok(())));
+        assert!(fs.exists("/._older"));
         sup.stop();
     }
 
