@@ -1,10 +1,27 @@
-// Right-click menu for the files-plus panel: Open, Open With (native apps), Reveal, Copy path.
-// Remote files are copied to a local cache with `hc exec --on <machine> cat` (binary safe), then opened.
+// Right-click menu for the Files panel: Open, Open With (native apps), Reveal, Copy path.
+// A remote file opens through the remote-files mount (edits save back in place). Builds without it fall back to
+// a copy in a local cache made with `hc exec --on <machine> cat`; that copy is not sent back.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { props, closeOverlay, theme, exec, home, notify, window } from "herdr";
 
 const q = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
+// A remote file as a local path through the remote-files mount: reads and writes go to the machine
+// in place, and only the bytes an app touches cross the network. Null when this build has no remote-files.
+async function mountedPath(on, path) {
+  for (let i = 0; i < 8; i++) {
+    let r;
+    try { r = await exec("herdr-app", ["do", "remote.path", JSON.stringify({ machine: on, path })]); }
+    catch { return null; }
+    let out = null;
+    try { out = JSON.parse(r.stdout); } catch {}
+    if (out?.path) return out.path;
+    if (out?.state !== "connecting") return null;
+    await exec("sleep", ["1"]);
+  }
+  return null;
+}
 
 async function localCopy(p) {
   const base = `${home()}/Library/Caches/herdr-open/${p.on}`;
@@ -18,7 +35,7 @@ async function localCopy(p) {
 async function openFile(p, app) {
   const mac = window()?.platform === "macos";
   try {
-    const path = p.on ? await localCopy(p) : p.path;
+    const path = p.on ? (await mountedPath(p.on, p.path)) ?? (await localCopy(p)) : p.path;
     const r = mac ? await exec("open", app ? ["-a", app, path] : [path]) : await exec("xdg-open", [path]);
     if (r.code !== 0) throw new Error(r.stderr || "open failed");
   } catch (e) {

@@ -49,10 +49,28 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
 
 const sq = x => `'${String(x).replace(/'/g, `'\\''`)}'`;
 // Opens a file in its native app. A remote file is first copied to a local cache with `hc exec cat`.
+// A remote file as a local path through the remote-files mount: reads and writes go to the machine
+// in place, and only the bytes an app touches cross the network. Null when this build has no remote-files.
+async function mountedPath(on, path) {
+  for (let i = 0; i < 8; i++) {
+    let r;
+    try { r = await exec("herdr-app", ["do", "remote.path", JSON.stringify({ machine: on, path })]); }
+    catch { return null; }
+    let out = null;
+    try { out = JSON.parse(r.stdout); } catch {}
+    if (out?.path) return out.path;
+    if (out?.state !== "connecting") return null;
+    await exec("sleep", ["1"]);
+  }
+  return null;
+}
+
 async function openNative(path, name, on) {
   try {
     let local = path;
-    if (on) {
+    const mounted = on ? await mountedPath(on, path) : null;
+    if (mounted) local = mounted;
+    else if (on) {
       const dir = `${home()}/Library/Caches/herdr-open/${on}${path.replace(/\/[^/]*$/, "")}`;
       local = `${dir}/${name}`;
       const r = await exec("sh", ["-c", `mkdir -p ${sq(dir)} && "$HOME/.local/bin/hc" exec --on ${sq(on)} --timeout 600 cat ${sq(path)} > ${sq(local + ".part")} && mv ${sq(local + ".part")} ${sq(local)}`], { timeout: 600000 });
