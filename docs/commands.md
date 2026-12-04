@@ -201,7 +201,7 @@ The local path of a file on a machine (an absolute path there), mounting the mac
 
 ## `remote.status`
 
-State of every machine's remote files: disconnected, connecting, connected or failed (with the last error), whether it is mounted, its private path, and the bytes moved. Machines never used are idle. Needs a build with the remote-files feature (macOS).
+State of every machine's remote files: disconnected, connecting, connected or failed (with the last error), whether it is mounted, its private path, and the bytes moved. A mounted machine also has `health` (ok, degraded, recovering or failed) with `health_detail`: the reason, the last probe's time, result and latency, the last recovery action and its result, and the recovery count; a wedged mount is probed and recovered by itself. Machines never used are idle. Needs a build with the remote-files feature (macOS).
 
 No arguments.
 

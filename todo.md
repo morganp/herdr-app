@@ -61,6 +61,17 @@ Key policy (macOS defaults):
 - [ ] Gap: `win98` pane title bar (`defaults/mods/win98/window.js`) shows only "Browser" for a browser pane (no address, back/forward or page title); its taskbar uses `tab.name`, so tab titles are fine
 - [ ] CHANGELOG: not edited (written at release time and uploaded unchanged); draft below
 
+## Remote files (feature `remote-files`, branch `feature/remote-files`, local only)
+- [x] NFSv3 over a unix socket backed by SFTP, supervisor, reconnect, stale-mount cleanup, HRF2 handles, uid and MOUNT guards
+- [x] Mount health probe (child `stat` with kill, direct server check, restart then remount then failed, anti-flap), `health` in `remote.status`
+- [x] Overwrite rename via `posix-rename@openssh.com`, POSIX errnos, replaced id ended; symlink argument order for OpenSSH
+- [x] `._` AppleDouble files refused (they littered the machine)
+- [ ] Decide: `RENAME_SWAP`/`RENAME_EXCL`/`exchangedata` are `ENOTSUP` over NFSv3; apps fall back, nothing to do unless one misbehaves
+- [ ] An fd held on a file that a rename replaced reads cached pages and loses writes (SFTP has no inode); document in the UI if it matters
+- [ ] Run the health and save scripts against a second machine and a non-OpenSSH sftp server (the no-extension path is unit-tested only)
+- [ ] UI, `open` integration, caching policy tuning, locking, extended attributes, hard links, remote change notifications
+- [ ] Idea: Tailscale built into the app (reach machines without a system VPN or ssh config). We did it before for an iOS terminal: `~/Library/Mobile Documents/com~apple~CloudDocs/Documents (home)/Code/apple_tailscale_ssh_terminal` (Shellscale; see its CLAUDE.md and README). Not started; needs a design pass and Can's OK (AGENTS.md "ask Can").
+
 ## Later: remote spaces
 - [ ] Page traffic through the space's machine: tunnel in herdr-core (fork
       herdrdev/herdr-core) + WebKit proxy config (macOS 14+). Check WebKit proxy support first.

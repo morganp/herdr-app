@@ -835,7 +835,7 @@ The main ones:
   apps: mounted privately on first use, no Finder or /Volumes entry, no copies;
   returns the private root), `remote.path {machine, path}` (the local path of a
   file at an absolute path on the machine), `remote.status` (state per machine:
-  disconnected, connecting, connected or failed, mounted, bytes moved) and
+  disconnected, connecting, connected or failed, mounted, health, bytes moved) and
   `remote.unmount {machine}`; a mount that takes longer than a few seconds
   answers "still connecting", call again; needs a build with the remote-files
   feature (macOS), else they fail with "not available in this build",
