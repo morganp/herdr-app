@@ -37,10 +37,22 @@ overlays paint on top, and it hides itself when not painted.
 - [ ] Later: persist back/forward history and scroll position (not done on purpose)
 
 ## Phase 4: input, focus, overlays
-- [ ] Click into page focuses the pane; `pane.go` / restore focus reach the web view
-- [ ] Modal overlays take mouse input; corner covers paint over the page
-- [ ] Snapshot image for pane drag and float animations
-- [ ] Decide which Herdr keys fire before the page (`reserve_action` is all or nothing)
+- [x] Click into page focuses the pane; `pane.go` / restore focus reach the web view
+      (render: `page_focus_gain` compares the web view's GPUI focus with last frame, so only a gain moves the model; `pane_focus` returns the web view handle, so sync, `restore_focus` and `refocus_pane` give the page first responder; GPUI's NativeView then makes the NSView first responder and takes it back when a terminal is focused)
+- [x] Modal overlays take mouse input: already by GPUI's hit test (the GPUI view sits above the native view and only passes a click through where the topmost hitbox is the native view; dialog backdrops and popups have hitboxes, so clicks and wheel stay with them). No patch needed.
+- [x] Corner covers: layer `cornerRadius` + `masksToBounds` on the WKWebView from the pane frame radius (`BrowserView::set_corner_radius`)
+- [x] Snapshot image for pane drag and float animations: not needed. Pane drag only draws a drop preview over the panes (the pane never moves) and floats hold mods and terminals, never a browser pane, so the native view never has to follow a transform. Revisit with `takeSnapshotWithConfiguration` only if a browser pane ever moves visually (animated tab slide, floating browser).
+- [x] Key policy (see table in defaults/AGENTS.md): `reserve_action` for `ShellAction`, `CommandBinding` and the macOS app actions, so every Herdr binding fires before the page; editing and navigation keys stay with the page because shipped `global` binds none of them (test `shipped_keys_leave_the_pages_keys_to_the_page`). New `mod:browser` section, default `cmd-l` -> `browser.navigate`.
+- [ ] Manual window check of Phase 4
+- [ ] Later: find in page (Cmd+F needs a find bar; WKWebView `find(_:configuration:)` exists), hover grip over a browser pane's top strip (the page swallows mouse moves there, so panes without a header cannot show the drag grip over a page)
+
+Key policy (macOS defaults):
+| Key | Goes to |
+| --- | --- |
+| Cmd+T/W/N/D/P/B, Cmd+Shift+P/W/D/L, Cmd+1-9, Ctrl+1-9, Ctrl+Tab, Cmd+Shift+[ ], Cmd+Alt+arrows, Cmd+[ ], F2, Cmd+Q/H/M/, , zoom, help | Herdr, before the page |
+| Cmd+L | Herdr (`mod:browser`: address prompt), before the page |
+| Cmd+C/V/X/A/Z, Cmd+F, arrows, typing, Tab, Esc, Cmd+arrows, Alt+arrows | the page |
+| Any key a user binds in `global`, `layout:*` or `mod:browser` | Herdr, before the page |
 
 ## Phase 5: docs and release
 - [ ] defaults/AGENTS.md, src/SKILL.md, defaults/herdr.d.ts, `just api-update`, CHANGELOG

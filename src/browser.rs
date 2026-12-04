@@ -6,12 +6,15 @@
 
 use gpui::{App, Context, Entity, FocusHandle, Focusable, IntoElement, NativeView, Render, Window, div, prelude::*};
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::msg_send;
 use objc2::MainThreadMarker;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
 use crate::browser_state::BrowserState;
 use crate::commands::BrowserAction;
 use serde_json::Value;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -27,6 +30,8 @@ pub struct BrowserView {
     native: NativeView,
     // Keeps the web view alive next to the NativeView, which retains it too.
     web: Retained<WKWebView>,
+    /// The corner radius (points) last given to the web view's layer.
+    radius: Cell<f32>,
 }
 
 impl BrowserView {
@@ -46,7 +51,18 @@ impl BrowserView {
         let native = unsafe { NativeView::new(view, window, cx) }
             .map_err(|e| tracing::error!("browser pane: no native view: {e:#}"))
             .ok()?;
-        let browser = Self { native, web };
+        // Herdr's own bindings fire before the page, whatever it does with the key:
+        // every action type a keys.json binding becomes (reservation is per type,
+        // so editing keys such as Cmd+C stay with the page by not being bound
+        // in the sections that apply to a browser pane; see `browser_state::PAGE_KEYS`).
+        native.reserve_action::<herdr_shell::action::ShellAction>();
+        native.reserve_action::<crate::keys::CommandBinding>();
+        native.reserve_action::<crate::macos::Quit>();
+        native.reserve_action::<crate::macos::Hide>();
+        native.reserve_action::<crate::macos::HideOthers>();
+        native.reserve_action::<crate::macos::ShowAll>();
+        native.reserve_action::<crate::macos::Settings>();
+        let browser = Self { native, web, radius: Cell::new(0.0) };
         browser.navigate(url);
         Some(cx.new(|_| browser))
     }
@@ -77,6 +93,24 @@ impl BrowserView {
                 BrowserAction::Reload => drop(self.web.reload()),
                 BrowserAction::Stop => self.web.stopLoading(),
                 BrowserAction::Navigate(url) => self.navigate(url),
+            }
+        }
+    }
+
+    /// Rounds the page's corners to match the pane frame, as GPUI cannot clip
+    /// a native view to anything but a rectangle.
+    pub fn set_corner_radius(&self, radius: f32) {
+        if self.radius.replace(radius) == radius {
+            return;
+        }
+        // SAFETY: the web view is live and this runs on the main thread; the layer
+        // is a CALayer, which takes these two properties.
+        unsafe {
+            let _: () = msg_send![&*self.web, setWantsLayer: true];
+            let layer: Option<Retained<AnyObject>> = msg_send![&*self.web, layer];
+            if let Some(layer) = layer {
+                let _: () = msg_send![&*layer, setCornerRadius: f64::from(radius)];
+                let _: () = msg_send![&*layer, setMasksToBounds: radius > 0.0];
             }
         }
     }
@@ -113,6 +147,7 @@ impl Focusable for BrowserView {
 
 impl Render for BrowserView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.native.clone())
+        // The `mod:browser` section of keys.json applies while the page has the keyboard.
+        div().size_full().key_context(crate::window::key_context("Mod", "mod", "browser")).child(self.native.clone())
     }
 }

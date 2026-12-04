@@ -45,6 +45,7 @@ const SHIPPED_MACOS_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.4-keys.macos.json"),
     include_str!("keys/shipped/v0.1.5-keys.macos.json"),
     include_str!("keys/shipped/v0.1.15-keys.macos.json"),
+    include_str!("keys/shipped/v0.1.20-keys.macos.json"),
 ];
 
 #[derive(serde::Deserialize)]
@@ -340,6 +341,23 @@ mod tests {
         ] {
             assert_eq!(shortcut_label(keys), if cfg!(target_os = "macos") { mac } else { linux }, "{keys}");
         }
+    }
+
+    #[test]
+    fn shipped_keys_leave_the_pages_keys_to_the_page() {
+        // A browser pane reserves Herdr's bindings so they fire before the page, so
+        // none of the keys a page edits and navigates with may be bound globally.
+        let defaults: super::Sections = serde_json::from_str(include_str!("../defaults/keys.macos.json")).unwrap();
+        let global = &defaults["global"];
+        for key in crate::browser_state::PAGE_KEYS {
+            assert!(!global.contains_key(*key), "{key} is bound globally, so a web page could not use it");
+        }
+        // Cmd+L asks for an address, only while a browser page has the keyboard.
+        match defaults["mod:browser"].get("cmd-l") {
+            Some(super::Binding::String(action)) => assert_eq!(action, "browser.navigate"),
+            _ => panic!("cmd-l should open the address prompt in a browser pane"),
+        }
+        assert_eq!(defaults.values().filter(|s| s.contains_key("cmd-l")).count(), 1, "cmd-l is bound once");
     }
 
     #[test]

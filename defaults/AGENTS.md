@@ -847,6 +847,19 @@ The main ones:
   whose focused pane is a browser is called after the page title (else the
   address' host, else "Browser"): `tabs()[i].page` is true then, `name` holds
   it, and `tab.rename` with a name still wins.
+  Focus: clicking into a page makes its pane the focused pane (so `browser.back`
+  and the other defaults act on it), and focusing a browser pane (`pane.go`, a
+  tab switch, closing a dialog) gives its page the keyboard; focusing a terminal
+  takes it away. Dialogs, menus and other overlays over a page take the mouse
+  and wheel there, not the page. Page corners follow the pane's `radius`.
+  Keys: Herdr's own bindings (every `keys.json` action, plus quit, hide and
+  settings) fire before the page sees the key, so a page cannot swallow Cmd+T,
+  Cmd+W, tab or pane keys. Anything not bound in `global` or `mod:browser` goes
+  to the page (typing, arrows, Cmd+C/V/X/A/Z); do not bind those globally. The
+  `mod:browser` section of `keys.json` applies while a page has the keyboard;
+  the macOS default is `"cmd-l": "browser.navigate"` (asks for an address).
+  Panes are never moved natively, so dragging a pane shows the usual drop
+  preview over the page rather than a snapshot.
   `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
   `terminal.peek {terminal}` (peek over the tab, with keep-as-tab and close),
   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;

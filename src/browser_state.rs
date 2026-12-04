@@ -63,6 +63,29 @@ pub fn tab_label(title: &str, url: &str) -> String {
     if host.is_empty() { "Browser".to_owned() } else { host.to_owned() }
 }
 
+/// Which pane a click into a web page should make Herdr's focused pane.
+///
+/// `previous` and `now` are the browser pane whose web view held the keyboard
+/// at the last and the current frame; `model` is the pane Herdr focuses. Only
+/// a web view that *gained* the keyboard counts: one that has held it since
+/// before (while the model moved elsewhere and focus has not caught up yet)
+/// must not pull the model back, or the two would take turns forever.
+pub fn page_focus_gain(previous: Option<&str>, now: Option<&str>, model: Option<&str>) -> Option<String> {
+    let now = now?;
+    (previous != Some(now) && model != Some(now)).then(|| now.to_owned())
+}
+
+/// Keys the page keeps. Herdr reserves its own bindings so they fire before
+/// the page (see `browser.rs`); these must therefore never be bound in the
+/// `global` section of the shipped keys, or Herdr would take them from the page.
+#[cfg(test)]
+pub const PAGE_KEYS: &[&str] = &[
+    "cmd-c", "cmd-v", "cmd-x", "cmd-a", "cmd-z", "cmd-shift-z", "cmd-f", "cmd-g",
+    "left", "right", "up", "down", "space", "enter", "tab", "shift-tab", "backspace",
+    "pageup", "pagedown", "home", "end", "cmd-left", "cmd-right", "cmd-up", "cmd-down",
+    "alt-left", "alt-right", "cmd-backspace", "alt-backspace", "escape",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +147,17 @@ mod tests {
         assert_eq!(tab_label("", "https://a.test#frag"), "a.test");
         assert_eq!(tab_label("", "about:blank"), "Browser");
         assert_eq!(tab_label("", ""), "Browser");
+    }
+
+    #[test]
+    fn only_a_page_that_gains_the_keyboard_takes_the_focus() {
+        // Clicked into a page that Herdr had not focused.
+        assert_eq!(page_focus_gain(None, Some("b"), Some("t")), Some("b".into()));
+        assert_eq!(page_focus_gain(Some("a"), Some("b"), Some("a")), Some("b".into()));
+        // Already focused, or nothing holds the keyboard.
+        assert_eq!(page_focus_gain(None, Some("b"), Some("b")), None);
+        assert_eq!(page_focus_gain(Some("a"), None, Some("a")), None);
+        // Held since before: the model moved on and focus has not caught up.
+        assert_eq!(page_focus_gain(Some("b"), Some("b"), Some("t")), None);
     }
 }

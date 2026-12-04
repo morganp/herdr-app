@@ -178,7 +178,7 @@ fn default_layout(name: &str) -> Node {
 
 /// `Name key = value`, built rather than parsed: gpui's parser never returns
 /// on a value with a character like `.` (a mod folder `a.b`), so names go in whole.
-fn key_context(name: &'static str, key: &'static str, value: &str) -> KeyContext {
+pub(crate) fn key_context(name: &'static str, key: &'static str, value: &str) -> KeyContext {
     let mut context = KeyContext::default();
     context.add(name);
     context.set(key, value.to_owned());
@@ -465,6 +465,8 @@ pub struct AppWindow {
     browsers: HashMap<String, Option<Entity<crate::browser::BrowserView>>>,
     /// What each browser pane's page reports (pane id), for the pane snapshot mods read.
     browser_states: HashMap<String, crate::browser_state::BrowserState>,
+    /// The browser pane whose web view held the keyboard at the last frame.
+    browser_focused: Option<String>,
     float_drag: Option<floats::FloatDrag>,
     pane_drag: Option<pane_drag::PaneDrag>,
     pane_grip_hover: Option<String>,
@@ -610,6 +612,7 @@ impl AppWindow {
             #[cfg(all(feature = "browser", target_os = "macos"))]
             browsers: HashMap::new(),
             browser_states: HashMap::new(),
+            browser_focused: None,
             float_drag: None,
             pane_drag: None,
             pane_grip_hover: None,
@@ -2064,7 +2067,32 @@ impl AppWindow {
     }
 
     fn pane_focus(&self, pane: &str, cx: &App) -> Option<FocusHandle> {
-        self.pane_term(pane).map(|t| t.view.read(cx).focus_target(cx))
+        self.pane_term(pane).map(|t| t.view.read(cx).focus_target(cx)).or_else(|| self.browser_focus(pane, cx))
+    }
+
+    /// The keyboard handle of a browser pane's web view: focusing it makes the page first responder.
+    fn browser_focus(&self, pane: &str, cx: &App) -> Option<FocusHandle> {
+        #[cfg(all(feature = "browser", target_os = "macos"))]
+        if let Some(Some(view)) = self.browsers.get(pane) {
+            return Some(gpui::Focusable::focus_handle(view.read(cx), cx));
+        }
+        let _ = (pane, cx);
+        None
+    }
+
+    /// The browser pane whose web view holds the keyboard now.
+    fn focused_browser(&self, window: &Window, cx: &App) -> Option<String> {
+        #[cfg(all(feature = "browser", target_os = "macos"))]
+        let found = self.browsers.iter().find_map(|(id, view)| {
+            let view = view.as_ref()?;
+            gpui::Focusable::focus_handle(view.read(cx), cx).is_focused(window).then(|| id.clone())
+        });
+        #[cfg(not(all(feature = "browser", target_os = "macos")))]
+        let found = {
+            let _ = (window, cx);
+            None
+        };
+        found
     }
 
     fn view_mod(&self, name: &str) -> Option<&Found> {
@@ -5178,7 +5206,11 @@ impl AppWindow {
                 if name == "browser" && matches!(self.browsers.get(&n.id), Some(Some(_))) =>
             {
                 match self.browsers.get(&n.id) {
-                    Some(Some(view)) => div().size_full().child(view.clone()).into_any_element(),
+                    Some(Some(view)) => {
+                        let radius = self.pane_style().and_then(|f| f.radius).map(|r| f32::from(settings::z(r)));
+                        view.read(cx).set_corner_radius(radius.unwrap_or(0.0));
+                        div().size_full().child(view.clone()).into_any_element()
+                    }
                     _ => div().into_any_element(),
                 }
             }
@@ -6328,6 +6360,20 @@ impl Render for AppWindow {
         }
         #[cfg(all(feature = "browser", target_os = "macos"))]
         self.sync_browsers(window, cx);
+        // A web view the person clicked into becomes the focused pane, like a terminal.
+        let page = self.focused_browser(window, cx);
+        let gained = crate::browser_state::page_focus_gain(self.browser_focused.as_deref(), page.as_deref(), self.model.focused_pane().as_deref());
+        self.browser_focused = page;
+        if let Some(id) = gained
+            && self.model.tab_of(&id).is_some()
+        {
+            self.focused_block = None;
+            self.model.focus_pane(&id);
+            self.focused_pane = Some(id);
+            self.synced_model_pane = self.model.focused_pane();
+            self.publish(cx);
+            self.save();
+        }
         self.publish_focused_selection(window, cx);
         self.tick_floats(window);
         self.apply_titlebar(window);
