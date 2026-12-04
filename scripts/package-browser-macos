@@ -1,5 +1,5 @@
 #!/bin/bash
-# Packages this fork's browser build as dist/Herdr-browser-<version>-arm64.zip,
+# Packages this fork's build (browser panes and remote files) as dist/Herdr-browser-<version>-arm64.zip,
 # for the morganp/tools Homebrew cask (`brew install morganp/tools/herdr-app-browser`).
 #
 #   scripts/package-browser-macos [version]   (default: Cargo.toml version + "-browser")
@@ -16,7 +16,8 @@ cd "$(dirname "$0")/.."
 base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 version=${1:-$base-browser}
 
-cargo build --release --locked --features browser
+# browser panes and remote files (macOS only); HERDR_FEATURES overrides.
+cargo build --release --locked --features "${HERDR_FEATURES:-browser,remote-files}"
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
