@@ -16,9 +16,10 @@ overlays paint on top, and it hides itself when not painted.
 
 ## Phase 1: commands and mod API
 - [ ] `Browser` component from the `herdr` host module (src/mods.rs), props `{ url, pane }`
-- [ ] `defaults/mods/browser/` (mod.json, main.js)
-- [ ] `browser.open { url, place: tab | right | down }` in src/commands.rs
-- [ ] Without the feature: "browser not available in this build"
+      (not done: see report; the NativeView is created and painted by the host in `render_block`, outside the QuickJS mod tree, so a mod-tree component needs a new host element type in herdr-shell. Deferred.)
+- [x] `defaults/mods/browser/` (mod.json, main.js)
+- [x] `browser.open { url, place: tab | right | down }` in src/commands.rs
+- [x] Without the feature: "browser not available in this build"
 
 ## Phase 2: navigation
 - [ ] Host functions: go, back, forward, reload, stop

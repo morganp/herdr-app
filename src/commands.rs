@@ -42,6 +42,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("pane.split", &[req("direction"), opt("pane"), opt("argv"), opt("mod"), opt("props")], "Split a pane (default: the focused one) \"right\" or \"down\" with a new terminal, or with a mod (`mod`, its `props`) beside it."),
     cmd("pane.close", &[opt("pane")], "Close a pane and end its terminal."),
     cmd("terminal.open", &[opt("argv"), opt("folder"), opt("place"), opt("name")], "Start a terminal: as a new tab (place \"tab\", default), or \"right\"/\"down\" of the focused pane."),
+    cmd("browser.open", &[req("url"), opt("place")], "Open a web page in a browser pane: as a new tab (place \"tab\"), or \"right\"/\"down\" of the focused pane (default \"right\"). A url without a scheme gets https://. Needs a build with the browser feature (macOS)."),
     cmd("terminal.keep", &[req("terminal"), opt("place")], "Give a running terminal without a pane (a sub-agent) a pane: a new tab, or \"right\"/\"down\"."),
     cmd("terminal.park", &[req("terminal")], "Take a terminal's pane away and disable core keep; it keeps running (a sub-agent shows under its parent again)."),
     cmd("terminal.right_click", &[req("to"), opt("terminal")], "Where right-clicks in a terminal (default: the focused one) go when its program takes the mouse: \"program\" or \"menu\" (Herdr's, the default). Shift+right-click is always the menu."),
@@ -161,6 +162,30 @@ pub fn missing(c: &Command, args: &Value) -> Option<&'static str> {
     })
 }
 
+/// The address a browser pane opens: trimmed, `https://` added when it has no scheme.
+pub fn browser_url(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("browser.open needs a url".into());
+    }
+    if url.chars().any(char::is_whitespace) {
+        return Err(format!("browser.open url {url:?} has spaces"));
+    }
+    let lower = url.to_ascii_lowercase();
+    let has_scheme = lower.contains("://") || ["about:", "data:", "file:", "mailto:"].iter().any(|s| lower.starts_with(s));
+    Ok(if has_scheme { url.to_owned() } else { format!("https://{url}") })
+}
+
+/// Where `browser.open` puts the page: a new tab, or a split of the focused pane (default right).
+pub fn browser_place(place: Option<&str>) -> Result<&'static str, String> {
+    match place {
+        None | Some("right") => Ok("right"),
+        Some("down") => Ok("down"),
+        Some("tab") => Ok("tab"),
+        Some(other) => Err(format!("browser.open place is \"tab\", \"right\" or \"down\", not {other:?}")),
+    }
+}
+
 /// The list as data, for `herdr-app commands` and mods.
 pub fn listing() -> Value {
     Value::Array(
@@ -234,5 +259,23 @@ mod tests {
         assert_eq!(missing(move_, &json!({ "id": "sp1", "index": 1 })), None);
         // Names are optional: none is Herdr's automatic one.
         assert_eq!(missing(find("space.new").unwrap(), &json!({})), None);
+    }
+
+    #[test]
+    fn browser_open_normalizes_its_url_and_place() {
+        assert_eq!(browser_url("  example.com/a "), Ok("https://example.com/a".into()));
+        assert_eq!(browser_url("localhost:3000"), Ok("https://localhost:3000".into()));
+        assert_eq!(browser_url("http://localhost:3000"), Ok("http://localhost:3000".into()));
+        assert_eq!(browser_url("about:blank"), Ok("about:blank".into()));
+        assert!(browser_url("   ").is_err());
+        assert!(browser_url("a b").is_err());
+        assert_eq!(browser_place(None), Ok("right"));
+        assert_eq!(browser_place(Some("tab")), Ok("tab"));
+        assert_eq!(browser_place(Some("down")), Ok("down"));
+        assert!(browser_place(Some("left")).is_err());
+        let open = find("browser.open").unwrap();
+        assert_eq!(missing(open, &json!({})), Some("url"));
+        assert_eq!(missing(open, &json!({ "url": "example.com" })), None);
+        assert_eq!(shorthand(open, "example.com"), json!({ "url": "example.com" }));
     }
 }

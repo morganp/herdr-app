@@ -132,6 +132,15 @@ Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the 
 | `place` | no |
 | `name` | no |
 
+## `browser.open`
+
+Open a web page in a browser pane: as a new tab (place "tab"), or "right"/"down" of the focused pane (default "right"). A url without a scheme gets https://. Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `url` | yes |
+| `place` | no |
+
 ## `terminal.keep`
 
 Give a running terminal without a pane (a sub-agent) a pane: a new tab, or "right"/"down".
