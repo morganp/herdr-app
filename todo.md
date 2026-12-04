@@ -12,7 +12,7 @@ overlays paint on top, and it hides itself when not painted.
 - [x] `src/browser.rs`: `BrowserView` entity, WKWebView in a `NativeView`, hard-coded URL
 - [x] `src/window.rs`: `browsers` map keyed by pane id; draw it for `Content::Mod { name: "browser" }`
 - [x] Default build and `--features browser` build both pass; tests pass (herdr-shell `a_readonly_script_editor_remains_selectable` already fails on upstream master)
-- [ ] Manual check with a scratch `HERDR_APP_HOME`: typing, IME, scroll, copy/paste, overlay on top, tab switch, split resize
+- [x] Manual check with a scratch `HERDR_APP_HOME`: typing, scroll, copy/paste, overlay on top, tab switch, split resize (user confirmed 2026-12-04; IME not tried)
 
 ## Phase 1: commands and mod API
 - [ ] `Browser` component from the `herdr` host module (src/mods.rs), props `{ url, pane }`
@@ -50,3 +50,4 @@ overlays paint on top, and it hides itself when not painted.
 - Build needs Zig 0.16.0: `ZIG=$PWD/target/zig-dl/zig-aarch64-macos-0.16.0/zig` (Homebrew has 0.17.1).
 - New dependencies: `cargo-about` 0.9.3 (`cargo install --locked cargo-about --version 0.9.3 --features cli`), then `just notices`.
 - Upstream is not rustfmt-formatted; don't run `cargo fmt` on whole files.
+- Test window: `HERDR_APP_HOME=<scratch>/home HC_SESSION=test-wk XDG_STATE_HOME=/tmp/hwk target/debug/herdr-app`. Keep XDG_STATE_HOME short: the core socket path must be under 104 bytes.
