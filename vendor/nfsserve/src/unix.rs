@@ -23,6 +23,9 @@ pub struct NFSUnixListener<T: NFSFileSystem + Send + Sync + 'static> {
     export_name: Arc<String>,
     transaction_tracker: Arc<TransactionTracker>,
     connections: AtomicU64,
+    // HERDR: the connections of this listener; dropping the listener ends them, so a restart
+    // makes the kernel's client connect again instead of staying on a wedged connection.
+    tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl<T: NFSFileSystem + Send + Sync + 'static> NFSUnixListener<T> {
@@ -46,6 +49,7 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSUnixListener<T> {
             export_name: Arc::from("/".to_string()),
             transaction_tracker: Arc::new(TransactionTracker::new(Duration::from_secs(60))),
             connections: AtomicU64::new(0),
+            tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
         })
     }
 
@@ -86,7 +90,9 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSUnixListener<T> {
                 transaction_tracker: self.transaction_tracker.clone(),
                 guard: self.guard.clone(),
             };
-            tokio::spawn(async move {
+            let mut tasks = self.tasks.lock().unwrap();
+            while tasks.try_join_next().is_some() {}
+            tasks.spawn(async move {
                 let _ = process_socket(socket, context).await;
             });
         }
