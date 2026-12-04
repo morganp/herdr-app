@@ -217,8 +217,14 @@ fn hold() {
     let data = std::fs::read(root.join("small.txt")).expect("read through the mount");
     println!("held {} ({:?}); mount output: {:?}", root.display(), String::from_utf8_lossy(&data).trim(), mount_lines());
     println!("socket {} machine {}", files.socket(&machine().id).unwrap().display(), machine().id);
+    // `remote.status` once a second into `$HRF_HOME/status.json`, for the scripts that measure from outside.
+    let status_file = PathBuf::from(env("HRF_HOME", "/tmp/hrf-home")).join("status.json");
     let stop = Arc::new(AtomicBool::new(false));
     while !stop.load(Ordering::SeqCst) {
+        let tmp = status_file.with_extension("tmp");
+        if std::fs::write(&tmp, files.status().to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &status_file);
+        }
         std::thread::sleep(Duration::from_secs(1));
     }
 }
