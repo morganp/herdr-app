@@ -50,11 +50,73 @@ export default class Pane extends View {
       .child(svg(`mods/pane/${icon}.svg`).size(14));
   }
 
+  navButton(t, id, icon, enabled, command, pane) {
+    return div()
+      .id(id)
+      .p(3)
+      .rounded(4)
+      .text_color(t.dim)
+      .when(!enabled, el => el.opacity(0.35))
+      .when(enabled, el => el
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          run(command, { pane });
+        }))
+      .child(svg(`mods/pane/${icon}.svg`).size(14));
+  }
+
+  // A browser pane: back, forward, reload (stop while loading) and its address.
+  browserHead(t, p) {
+    const pane = p.pane;
+    const b = p.browser ?? {};
+    return h_flex()
+      .id(`pane-head-${pane}`)
+      .size_full()
+      .px(10)
+      .gap(4)
+      .items_center()
+      .bg(t.background)
+      .text_size(12.5)
+      .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
+      .on_click(() => run("pane.focus", { pane }))
+      .child(this.navButton(t, `ph-back-${pane}`, "back", Boolean(b.can_go_back), "browser.back", pane))
+      .child(this.navButton(t, `ph-fwd-${pane}`, "forward", Boolean(b.can_go_forward), "browser.forward", pane))
+      .child(b.loading
+        ? this.navButton(t, `ph-stop-${pane}`, "close", true, "browser.stop", pane)
+        : this.navButton(t, `ph-reload-${pane}`, "reload", true, "browser.reload", pane))
+      .child(h_flex()
+        .id(`ph-addr-${pane}`)
+        .flex_1()
+        .min_w(0)
+        .h(24)
+        .ml(4)
+        .px(8)
+        .gap(8)
+        .items_center()
+        .rounded(6)
+        .bg(t.hover)
+        .cursor_pointer()
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          run("browser.navigate", { pane });
+        })
+        .child(div().flex_none().truncate().max_w(220).font_medium().text_color(p.focused ? t.foreground : t.muted).child(b.title || "Browser"))
+        .child(div().flex_1().truncate().text_color(t.dim).child(b.url || "")))
+      .when(b.loading, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+      .when(this.hovered, el => el
+        .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
+        .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
+        .child(this.button(t, `ph-z-${pane}`, p.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))
+        .child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane })));
+  }
+
   render() {
     const pane = props()?.pane;
     const all = panes();
     const p = all.find(p => p.pane === pane);
     if (!p) return div();
+    if (p.mod === "browser" && p.browser) return this.browserHead(theme(), p);
     const base = theme();
     const background = p.program_background;
     const t = background ? programInk(base, background) : base;

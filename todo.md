@@ -53,3 +53,4 @@ overlays paint on top, and it hides itself when not painted.
 - New dependencies: `cargo-about` 0.9.3 (`cargo install --locked cargo-about --version 0.9.3 --features cli`), then `just notices`.
 - Upstream is not rustfmt-formatted; don't run `cargo fmt` on whole files.
 - Test window: `HERDR_APP_HOME=<scratch>/home HC_SESSION=test-wk XDG_STATE_HOME=/tmp/hwk target/debug/herdr-app`. Keep XDG_STATE_HOME short: the core socket path must be under 104 bytes.
+- Pane headers differ per layout: `main` uses `sheet-pane`, `terminals` uses `terminals-pane`, the `pane` mod is for custom layouts. The address bar is in `sheet-pane` and `pane`; `terminals-pane` still shows a plain header for browser panes.
