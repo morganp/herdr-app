@@ -78,7 +78,7 @@ class Rpc:
             data = self.read(struct.unpack(">I", hdr)[0] & 0x7FFFFFFF)
         except (BrokenPipeError, ConnectionResetError):
             raise Closed()
-        xid, mtype, rstat = struct.unpack(">III", data[:12])
+        _xid, _mtype, rstat = struct.unpack(">III", data[:12])
         if rstat != 0:
             return ("rpc-denied", data[12:])
         vlen = struct.unpack(">I", data[16:20])[0]
