@@ -43,7 +43,7 @@ overlays paint on top, and it hides itself when not painted.
 - [x] Corner covers: layer `cornerRadius` + `masksToBounds` on the WKWebView from the pane frame radius (`BrowserView::set_corner_radius`)
 - [x] Snapshot image for pane drag and float animations: not needed. Pane drag only draws a drop preview over the panes (the pane never moves) and floats hold mods and terminals, never a browser pane, so the native view never has to follow a transform. Revisit with `takeSnapshotWithConfiguration` only if a browser pane ever moves visually (animated tab slide, floating browser).
 - [x] Key policy (see table in defaults/AGENTS.md): `reserve_action` for `ShellAction`, `CommandBinding` and the macOS app actions, so every Herdr binding fires before the page; editing and navigation keys stay with the page because shipped `global` binds none of them (test `shipped_keys_leave_the_pages_keys_to_the_page`). New `mod:browser` section, default `cmd-l` -> `browser.navigate`.
-- [ ] Manual window check of Phase 4
+- [x] Manual window check of Phase 4 (user confirmed 2026-12-04: click focus, focus return, overlay mouse, key policy, Cmd+L, corners)
 - [ ] Later: find in page (Cmd+F needs a find bar; WKWebView `find(_:configuration:)` exists), hover grip over a browser pane's top strip (the page swallows mouse moves there, so panes without a header cannot show the drag grip over a page)
 
 Key policy (macOS defaults):
