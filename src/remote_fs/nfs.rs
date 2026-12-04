@@ -175,8 +175,7 @@ impl NFSFileSystem for RemoteNfs {
 
     fn serverid(&self) -> cookieverf3 {
         // Stable: a listing started before a server restart can continue after it.
-        let h = self.ids.handle(0);
-        h[4..12].try_into().unwrap()
+        self.ids.verifier()
     }
 
     async fn lookup(&self, dirid: fileid3, name: &filename3) -> Result<fileid3, nfsstat3> {
@@ -355,6 +354,7 @@ impl NFSFileSystem for RemoteNfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_fs::access::Secret;
     use crate::remote_fs::backoff::Backoff;
     use crate::remote_fs::fake::{FakeConnector, FakeFs};
     use crate::remote_fs::supervisor::Config;
@@ -367,7 +367,7 @@ mod tests {
         let connector = FakeConnector::new(fs.clone());
         let sup = Supervisor::start(connector.clone(), quick());
         assert!(sup.wait_connected(Duration::from_secs(2)).await);
-        let ids = Arc::new(inodes::Inodes::open("m1", state, "/").unwrap());
+        let ids = Arc::new(inodes::Inodes::open("m1", state, "/", Secret::from_bytes([9; 32])).unwrap());
         let nfs = RemoteNfs::new(sup.clone(), ids);
         (connector, sup, nfs)
     }
@@ -476,5 +476,168 @@ mod tests {
         // The next call waits for the reconnect and works.
         assert!(nfs.create(ROOT, &n("x"), sattr3::default()).await.is_ok());
         sup.stop();
+    }
+
+    /// A raw ONC RPC client over the socket, as any other process could write it.
+    mod wire {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        pub struct Client(pub tokio::net::UnixStream, pub u32);
+
+        fn opaque(b: &[u8]) -> Vec<u8> {
+            let mut v = (b.len() as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(b);
+            v.resize(v.len() + (4 - b.len() % 4) % 4, 0);
+            v
+        }
+
+        pub enum Reply {
+            /// The connection ended.
+            Closed,
+            /// The call was refused by the RPC layer (MSG_DENIED).
+            Denied,
+            /// Accepted: the procedure's result bytes.
+            Ok(Vec<u8>),
+        }
+
+        impl Reply {
+            /// The first word of an accepted result (the nfsstat3 or mountstat3).
+            pub fn status(&self) -> Option<u32> {
+                match self {
+                    Reply::Ok(body) => Some(u32::from_be_bytes(body[..4].try_into().unwrap())),
+                    _ => None,
+                }
+            }
+        }
+
+        impl Client {
+            pub async fn call(&mut self, prog: u32, proc_: u32, uid: u32, args: &[u8]) -> Reply {
+                let mut cred = 0u32.to_be_bytes().to_vec();
+                cred.extend(opaque(b"test"));
+                for w in [uid, 20, 0] {
+                    cred.extend(w.to_be_bytes());
+                }
+                let mut msg = Vec::new();
+                self.1 += 1;
+                for w in [self.1, 0, 2, prog, 3, proc_, 1] {
+                    msg.extend(w.to_be_bytes());
+                }
+                msg.extend(opaque(&cred));
+                msg.extend([0u8; 8]);
+                msg.extend_from_slice(args);
+                let mut framed = (0x8000_0000u32 | msg.len() as u32).to_be_bytes().to_vec();
+                framed.extend(msg);
+                if self.0.write_all(&framed).await.is_err() {
+                    return Reply::Closed;
+                }
+                let mut header = [0u8; 4];
+                if self.0.read_exact(&mut header).await.is_err() {
+                    return Reply::Closed;
+                }
+                let mut data = vec![0u8; (u32::from_be_bytes(header) & 0x7fff_ffff) as usize];
+                if self.0.read_exact(&mut data).await.is_err() {
+                    return Reply::Closed;
+                }
+                if u32::from_be_bytes(data[8..12].try_into().unwrap()) != 0 {
+                    return Reply::Denied;
+                }
+                let verf = u32::from_be_bytes(data[16..20].try_into().unwrap()) as usize;
+                let at = 20 + verf + (4 - verf % 4) % 4;
+                Reply::Ok(data[at + 4..].to_vec())
+            }
+        }
+
+        pub fn fh(handle: &[u8]) -> Vec<u8> {
+            opaque(handle)
+        }
+
+        pub fn path(p: &str) -> Vec<u8> {
+            opaque(p.as_bytes())
+        }
+    }
+
+    /// Lets every peer connect, so the layers below the accept check can be tried by a plain client.
+    struct AnyPeer(Arc<crate::remote_fs::access::Access>);
+
+    impl nfsserve::guard::Guard for AnyPeer {
+        fn accept(&self, _: &nfsserve::guard::PeerCred) -> bool {
+            true
+        }
+        fn allow_call(&self, program: u32, procedure: u32, uid: Option<u32>) -> bool {
+            self.0.allow_call(program, procedure, uid)
+        }
+        fn allow_mount(&self, path: &[u8]) -> bool {
+            self.0.allow_mount(path)
+        }
+    }
+
+    async fn listen(nfs: &RemoteNfs, name: &str, relaxed: bool) -> (std::path::PathBuf, Arc<crate::remote_fs::access::Access>, tokio::task::JoinHandle<()>) {
+        let sock = std::env::temp_dir().join(format!("hrf-{name}-{}.sock", std::process::id()));
+        // SAFETY: getuid cannot fail.
+        let access = Arc::new(crate::remote_fs::access::Access::new(unsafe { libc::getuid() }));
+        let mut l = nfsserve::unix::NFSUnixListener::bind(&sock, nfs.clone()).unwrap();
+        if relaxed {
+            l.set_guard(Arc::new(AnyPeer(access.clone())));
+        } else {
+            l.set_guard(access.clone());
+        }
+        (sock, access, tokio::spawn(async move { let _ = l.handle_forever().await; }))
+    }
+
+    #[tokio::test]
+    async fn a_plain_process_cannot_even_start_a_conversation() {
+        let fs = FakeFs::new();
+        fs.put("/f.txt", b"abc");
+        let (_c, sup, nfs) = serve(&fs, None).await;
+        let (sock, access, task) = listen(&nfs, "gate", false).await;
+        let mut c = wire::Client(tokio::net::UnixStream::connect(&sock).await.unwrap(), 100);
+        // Its own pid is not the kernel's: closed before a byte is read, MOUNT or not.
+        access.arm_mount();
+        assert!(matches!(c.call(100005, 1, 501, &wire::path("/")).await, wire::Reply::Closed));
+        assert!(access.mount_armed(), "the refused peer did not use up the one MOUNT");
+        task.abort();
+        sup.stop();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn below_the_accept_check_the_mount_handles_and_uids_still_refuse() {
+        let fs = FakeFs::new();
+        fs.put("/f.txt", b"abc");
+        let (_c, sup, nfs) = serve(&fs, None).await;
+        let (sock, access, task) = listen(&nfs, "layers", true).await;
+        // SAFETY: getuid cannot fail.
+        let me = unsafe { libc::getuid() };
+        let mut c = wire::Client(tokio::net::UnixStream::connect(&sock).await.unwrap(), 100);
+        let mount = |p: &str| wire::path(p);
+        // MOUNT: nothing without the arm, one try per arm, only the export.
+        assert_eq!(c.call(100005, 1, me, &mount("/")).await.status(), Some(13));
+        access.arm_mount();
+        assert_eq!(c.call(100005, 1, me, &mount("/etc")).await.status(), Some(13));
+        assert_eq!(c.call(100005, 1, me, &mount("/")).await.status(), Some(13), "the wrong path used up the arm");
+        access.arm_mount();
+        let ok = c.call(100005, 1, me, &mount("/")).await;
+        assert_eq!(ok.status(), Some(0));
+        let wire::Reply::Ok(body) = ok else { unreachable!() };
+        let handle = body[8..8 + u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize].to_vec();
+        assert_eq!(c.call(100005, 1, me, &mount("/")).await.status(), Some(13), "a second MOUNT");
+        // With the real handle, our uid, the NFS program answers (GETATTR = 1).
+        assert_eq!(c.call(100003, 1, me, &wire::fh(&handle)).await.status(), Some(0));
+        // Another uid is denied by the RPC layer, even with the real handle.
+        assert!(matches!(c.call(100003, 1, me + 1, &wire::fh(&handle)).await, wire::Reply::Denied));
+        assert!(matches!(c.call(100003, 6, me + 1, &wire::fh(&handle)).await, wire::Reply::Denied));
+        // Root is let through.
+        assert_eq!(c.call(100003, 1, 0, &wire::fh(&handle)).await.status(), Some(0));
+        // The handle of the previous scheme and a made up one are BADHANDLE (10001).
+        let mut old = b"HRF1".to_vec();
+        old.extend_from_slice(&[0x11; 8]);
+        old.extend_from_slice(&1u64.to_le_bytes());
+        assert_eq!(c.call(100003, 1, me, &wire::fh(&old)).await.status(), Some(10001));
+        assert_eq!(c.call(100003, 1, me, &wire::fh(&[0u8; 28])).await.status(), Some(10001));
+        // Other RPC programs are refused.
+        assert!(matches!(c.call(100000, 3, me, &[]).await, wire::Reply::Denied));
+        task.abort();
+        sup.stop();
+        let _ = std::fs::remove_file(&sock);
     }
 }

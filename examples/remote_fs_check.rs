@@ -176,11 +176,12 @@ fn session() {
     report("b", format!("and again: marker ok={} {} ms", r.map(|d| d == MARK_MID).unwrap_or(false), took.as_millis()));
 
     // Listener restart on the same port.
-    let port = files.port(&m.id).unwrap();
+    let socket = files.socket(&m.id).unwrap();
     files.restart_server(&m.id);
     std::thread::sleep(Duration::from_millis(600));
-    let (r, took) = pread(&big, MID + 5 * 4096, 4096);
-    report("restart", format!("listener restarted: port {port} -> {}, read ok={} in {} ms", files.port(&m.id).unwrap(), r.is_ok(), took.as_millis()));
+    // An offset nothing has read yet, so the answer is not from the client's cache.
+    let (r, took) = pread(&big, 300 * 1024 * 1024 + 8192, 4096);
+    report("restart", format!("listener restarted on {}, read ok={} in {} ms", socket.display(), r.is_ok(), took.as_millis()));
 
     // (d) quit path.
     drop(big);
@@ -215,6 +216,7 @@ fn hold() {
     let root = files.mount_blocking(&machine(), Duration::from_secs(40)).expect("mount");
     let data = std::fs::read(root.join("small.txt")).expect("read through the mount");
     println!("held {} ({:?}); mount output: {:?}", root.display(), String::from_utf8_lossy(&data).trim(), mount_lines());
+    println!("socket {} machine {}", files.socket(&machine().id).unwrap().display(), machine().id);
     let stop = Arc::new(AtomicBool::new(false));
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_secs(1));

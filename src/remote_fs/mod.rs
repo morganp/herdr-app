@@ -1,8 +1,23 @@
-//! Files on saved machines as local paths: a loopback NFSv3 server whose store
-//! is SFTP over the system `ssh`, mounted privately (no root, hidden from Finder).
+//! Files on saved machines as local paths: an NFSv3 server whose store is SFTP over the
+//! system `ssh`, mounted privately (no root, hidden from Finder).
 //! See docs/remote-files.md. This module uses nothing else of the app, so tests
 //! and `examples/remote_fs_check.rs` can include it alone.
+//!
+//! The server listens on a unix socket, not a TCP port, and only the kernel's NFS client
+//! may talk to it (`access.rs`):
+//!
+//! - the socket sits in our `0700` directory, so no other user's process can connect itself
+//!   (the kernel client connects with root's rights, so the directory alone does not stop a
+//!   `mount_nfs` of the same path: the MOUNT rule below does);
+//! - every connection is checked before a byte is read: only the kernel client (peer pid 0,
+//!   uid 0) is served, so a process that connects itself, of any user, is closed at once;
+//! - MOUNT answers once per `arm_mount`, for the export only, so nobody can mount a second time;
+//! - file handles carry a MAC under a per-mount secret (`inodes.rs`), so none can be made up;
+//! - NFS calls whose AUTH_SYS uid is not ours (or root's) are refused.
+//!
+//! Same-uid processes are not fully excluded; the threat model in the doc says what stays open.
 
+mod access;
 mod backend;
 mod backoff;
 #[cfg(test)]
@@ -15,11 +30,11 @@ mod state;
 mod supervisor;
 
 use backend::Connector;
-use nfsserve::tcp::{NFSTcp, NFSTcpListener};
+use nfsserve::unix::NFSUnixListener;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use supervisor::{Config, Supervisor};
@@ -28,7 +43,7 @@ use tokio::sync::Notify;
 
 /// How long a first connection may take before `mount` gives up with ssh's message.
 const CONNECT_WAIT: Duration = Duration::from_secs(25);
-/// How long a lost listener port is retried before the mount moves to a new port.
+/// How long a lost listener socket is bound again before the server gives up.
 const REBIND_TRIES: u32 = 20;
 const REBIND_EVERY: Duration = Duration::from_millis(250);
 
@@ -48,7 +63,10 @@ struct Active {
     dir: PathBuf,
     sup: Arc<Supervisor>,
     counters: Arc<sftp::Counters>,
-    port: AtomicU16,
+    /// The unix socket the kernel's NFS client connects to.
+    socket: PathBuf,
+    /// Where the handle secret is saved.
+    secret_path: PathBuf,
     mounted: AtomicBool,
     restart: Notify,
     server: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -113,7 +131,27 @@ impl RemoteFiles {
     /// Touches only NFS mounts below our directory. Quick when there are none.
     pub fn clean_stale(&self) -> Vec<String> {
         let owned: Vec<PathBuf> = self.entries.lock().unwrap().values().filter_map(|e| e.active.lock().unwrap().as_ref().map(|a| a.dir.clone())).collect();
-        mount::clean_stale(&self.base, &owned)
+        let mut done = mount::clean_stale(&self.base, &owned);
+        // The handles of a mount that is gone are dead: forget their secrets and sockets.
+        let live: Vec<String> = self.entries.lock().unwrap().iter().filter(|(_, e)| e.active.lock().unwrap().is_some()).map(|(id, _)| id.clone()).collect();
+        if let Ok(read) = std::fs::read_dir(self.base.join(".state")) {
+            for item in read.flatten() {
+                let name = item.file_name().to_string_lossy().to_string();
+                let Some(id) = name.strip_suffix(".key") else { continue };
+                if !live.iter().any(|l| l == id) {
+                    access::Secret::remove(&item.path());
+                    done.push(format!("forgot the handle secret of {id}"));
+                }
+            }
+            // Socket names carry only the start of the machine id; a live one is never removed.
+            let live_sockets: Vec<PathBuf> = self.entries.lock().unwrap().values().filter_map(|e| e.active.lock().unwrap().as_ref().map(|a| a.socket.clone())).collect();
+            for item in std::fs::read_dir(self.base.join(".state")).into_iter().flatten().flatten() {
+                if item.path().extension().is_some_and(|e| e == "sock") && !live_sockets.contains(&item.path()) {
+                    let _ = std::fs::remove_file(item.path());
+                }
+            }
+        }
+        done
     }
 
     /// Mounts `machine` (once) and returns its private root. Waits at most `wait`; a mount that takes
@@ -158,31 +196,41 @@ impl RemoteFiles {
             let _ = std::fs::remove_dir(&dir);
             return Err(format!("cannot reach {} ({}): {why}", machine.name, machine.target));
         }
-        let ids = inodes::Inodes::open(&machine.id, Some(self.base.join(".state").join(format!("{}.ids", machine.id))), &machine.root).map_err(|e| format!("cannot open the file id table: {e}"))?;
+        let secret_path = self.base.join(".state").join(format!("{}.key", machine.id));
+        let secret = access::Secret::load_or_create(&secret_path).map_err(|e| format!("cannot keep the handle secret: {e}"))?;
+        let ids = inodes::Inodes::open(&machine.id, Some(self.base.join(".state").join(format!("{}.ids", machine.id))), &machine.root, secret).map_err(|e| format!("cannot open the file id table: {e}"))?;
         let fs = nfs::RemoteNfs::new(sup.clone(), Arc::new(ids));
-        let listener = NFSTcpListener::bind("127.0.0.1:0", fs.clone()).await.map_err(|e| format!("cannot listen on loopback: {e}"))?;
-        let port = listener.get_listen_port();
+        let socket = mount::socket_path(&self.base, &machine.id)?;
+        // SAFETY: getuid cannot fail.
+        let access = Arc::new(access::Access::new(unsafe { libc::getuid() }));
+        let listener = bind(&socket, &fs, &access).map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
         let active = Arc::new(Active {
             machine: machine.clone(),
             dir: dir.clone(),
             sup: sup.clone(),
             counters,
-            port: AtomicU16::new(port),
+            socket: socket.clone(),
+            secret_path,
             mounted: AtomicBool::new(false),
             restart: Notify::new(),
             server: Mutex::new(None),
             since: Instant::now(),
         });
-        *active.server.lock().unwrap() = Some(tokio::spawn(serve(active.clone(), listener, fs)));
+        *active.server.lock().unwrap() = Some(tokio::spawn(serve(active.clone(), listener, fs, access.clone())));
         *entry.active.lock().unwrap() = Some(active.clone());
         let target = dir.clone();
-        let mounted = tokio::task::spawn_blocking(move || mount::mount(&target, port)).await.map_err(|e| e.to_string())?;
+        // The one MOUNT the server will answer: the kernel's, for this command.
+        access.arm_mount();
+        let sock = socket.clone();
+        let mounted = tokio::task::spawn_blocking(move || mount::mount(&target, &sock)).await.map_err(|e| e.to_string());
+        access.disarm_mount();
+        let mounted = mounted?;
         if let Err(e) = mounted {
             self.teardown(&entry, &active).await;
             return Err(e);
         }
         active.mounted.store(true, Ordering::SeqCst);
-        tracing::info!("remote files: {} mounted at {} (port {port})", machine.name, dir.display());
+        tracing::info!("remote files: {} mounted at {} (socket {})", machine.name, dir.display(), socket.display());
         Ok(dir)
     }
 
@@ -198,6 +246,9 @@ impl RemoteFiles {
             task.abort();
         }
         let _ = std::fs::remove_dir(&active.dir);
+        // An explicit unmount: the next mount gets new handles.
+        let _ = std::fs::remove_file(&active.socket);
+        access::Secret::remove(&active.secret_path);
         let mut slot = entry.active.lock().unwrap();
         if slot.as_ref().is_some_and(|a| Arc::ptr_eq(a, active)) {
             *slot = None;
@@ -254,7 +305,7 @@ impl RemoteFiles {
                     "connections": s.connections,
                     "mounted": a.mounted.load(Ordering::SeqCst),
                     "path": a.dir,
-                    "port": a.port.load(Ordering::SeqCst),
+                    "socket": a.socket,
                     "up_secs": a.since.elapsed().as_secs(),
                     "bytes": { "read": read, "written": written, "wire_rx": rx, "wire_tx": tx },
                 })
@@ -272,18 +323,18 @@ impl RemoteFiles {
         }
     }
 
-    /// Restarts the listener of a machine on the same port (the recovery path; `examples/remote_fs_check.rs` uses it).
+    /// Restarts the listener of a machine on the same socket (the recovery path; `examples/remote_fs_check.rs` uses it).
     #[allow(dead_code)]
     pub fn restart_server(&self, machine_id: &str) -> bool {
         let active = self.entries.lock().unwrap().get(machine_id).and_then(|e| e.active.lock().unwrap().clone());
         active.map(|a| a.restart.notify_one()).is_some()
     }
 
-    /// The listener port of a machine (`examples/remote_fs_check.rs` uses it).
+    /// The listener socket of a machine (`examples/remote_fs_check.rs` uses it).
     #[allow(dead_code)]
-    pub fn port(&self, machine_id: &str) -> Option<u16> {
+    pub fn socket(&self, machine_id: &str) -> Option<PathBuf> {
         let active = self.entries.lock().unwrap().get(machine_id).and_then(|e| e.active.lock().unwrap().clone());
-        active.map(|a| a.port.load(Ordering::SeqCst))
+        active.map(|a| a.socket.clone())
     }
 }
 
@@ -305,61 +356,42 @@ fn relative_to_root(root: &str, remote: &str) -> Result<PathBuf, String> {
     Ok(rel.to_path_buf())
 }
 
-/// Serves NFS on the mount's port. When the listener dies it is bound again on the
-/// same port (the mount and its handles stay valid); when that fails, the mount moves to a new port.
-async fn serve(active: Arc<Active>, mut listener: NFSTcpListener<nfs::RemoteNfs>, fs: nfs::RemoteNfs) {
+/// Binds the socket and attaches the policy.
+fn bind(socket: &Path, fs: &nfs::RemoteNfs, access: &Arc<access::Access>) -> std::io::Result<NFSUnixListener<nfs::RemoteNfs>> {
+    let mut listener = NFSUnixListener::bind(socket, fs.clone())?;
+    listener.set_guard(access.clone());
+    Ok(listener)
+}
+
+/// Serves NFS on the mount's socket. When the listener dies it is bound again on the same
+/// path (the mount and its handles stay valid: the kernel client connects to the path again).
+async fn serve(active: Arc<Active>, mut listener: NFSUnixListener<nfs::RemoteNfs>, fs: nfs::RemoteNfs, access: Arc<access::Access>) {
     loop {
         tokio::select! {
             r = listener.handle_forever() => tracing::warn!("remote files: NFS listener ended: {r:?}"),
             _ = active.restart.notified() => tracing::info!("remote files: restarting the NFS listener"),
         }
         drop(listener);
-        let port = active.port.load(Ordering::SeqCst);
         let mut again = None;
         for _ in 0..REBIND_TRIES {
-            match NFSTcpListener::bind(&format!("127.0.0.1:{port}"), fs.clone()).await {
+            match bind(&active.socket, &fs, &access) {
                 Ok(l) => {
                     again = Some(l);
                     break;
                 }
-                Err(e) => tracing::warn!("remote files: cannot rebind port {port}: {e}"),
+                Err(e) => tracing::warn!("remote files: cannot bind {}: {e}", active.socket.display()),
             }
             tokio::time::sleep(REBIND_EVERY).await;
         }
         listener = match again {
             Some(l) => l,
-            None => match move_to_new_port(&active, &fs).await {
-                Some(l) => l,
-                None => {
-                    active.sup.stop();
-                    return;
-                }
-            },
+            None => {
+                tracing::error!("remote files: {} lost its socket", active.machine.name);
+                active.mounted.store(false, Ordering::SeqCst);
+                active.sup.stop();
+                return;
+            }
         };
-    }
-}
-
-async fn move_to_new_port(active: &Arc<Active>, fs: &nfs::RemoteNfs) -> Option<NFSTcpListener<nfs::RemoteNfs>> {
-    let listener = NFSTcpListener::bind("127.0.0.1:0", fs.clone()).await.ok()?;
-    let port = listener.get_listen_port();
-    let dir = active.dir.clone();
-    let remounted = tokio::task::spawn_blocking(move || {
-        mount::unmount(&dir)?;
-        mount::mount(&dir, port)
-    })
-    .await
-    .ok()?;
-    match remounted {
-        Ok(()) => {
-            active.port.store(port, Ordering::SeqCst);
-            tracing::warn!("remote files: {} moved to port {port}", active.machine.name);
-            Some(listener)
-        }
-        Err(e) => {
-            tracing::error!("remote files: cannot mount again: {e}");
-            active.mounted.store(false, Ordering::SeqCst);
-            None
-        }
     }
 }
 

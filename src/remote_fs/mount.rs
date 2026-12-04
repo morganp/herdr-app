@@ -80,16 +80,53 @@ pub fn is_mounted(dir: &Path) -> bool {
     list().iter().any(|e| e.path == dir || e.path == real)
 }
 
-pub fn options(port: u16) -> String {
-    format!("vers=3,tcp,port={port},mountport={port},nolocks,nobrowse,noresvport,soft,dumbtimer,timeo={NFS_TIMEO_TENTHS},retrans=3")
+/// The NFS client in the kernel connects to a unix socket (`proto=ticotsord`); both the NFS and
+/// the mount protocol use it, so no TCP port exists. The host part of the specification is
+/// `<socket path>`, which is how `mount_nfs` is told the host is a local socket.
+pub fn options(socket: &str) -> String {
+    format!("vers=3,proto=ticotsord,port={socket},mountport={socket},nolocks,nobrowse,soft,dumbtimer,timeo={NFS_TIMEO_TENTHS},retrans=3")
+}
+
+/// What `mount` lists as the source of a mount of `socket`.
+pub fn spec(socket: &str) -> String {
+    format!("<{socket}>:/")
 }
 
 /// `mount_nfs` as the normal user on a directory the user owns; `nobrowse` keeps it out of Finder and /Volumes.
-pub fn mount(dir: &Path, port: u16) -> Result<(), String> {
+pub fn mount(dir: &Path, socket: &Path) -> Result<(), String> {
     let dir_s = dir.to_str().ok_or("the mount path is not UTF-8")?;
-    let opts = options(port);
-    let done = run(MOUNT_NFS, &["-o", &opts, "127.0.0.1:/", dir_s], COMMAND_TIMEOUT)?;
+    let socket = socket.to_str().ok_or("the socket path is not UTF-8")?;
+    let opts = options(socket);
+    let done = run(MOUNT_NFS, &["-o", &opts, &spec(socket), dir_s], COMMAND_TIMEOUT)?;
     if done.ok { Ok(()) } else { Err(format!("mount_nfs failed: {}", done.stderr)) }
+}
+
+/// A `sockaddr_un` holds 103 bytes of path, and the path travels inside a comma separated
+/// option and a `<...>:/` specification.
+pub fn socket_path_fits(path: &Path) -> bool {
+    let Some(text) = path.to_str() else { return false };
+    text.len() <= 100 && !text.contains([',', ':', '<', '>', '\n']) && !text.contains(" on ")
+}
+
+/// Where the socket of a machine lives: next to the state files (inside our `0700` directory)
+/// when the path fits, else in a private directory of the user's temporary files.
+pub fn socket_path(base: &Path, machine_id: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let name = format!("{}.sock", machine_id.chars().filter(char::is_ascii_alphanumeric).take(12).collect::<String>());
+    let near = base.join(".state").join(&name);
+    if socket_path_fits(&near) {
+        return Ok(near);
+    }
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let dir = std::env::temp_dir().join(format!("herdr-rf-{uid}"));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err(format!("{} is not a private directory of ours", dir.display()));
+    }
+    let far = dir.join(&name);
+    if socket_path_fits(&far) { Ok(far) } else { Err(format!("no short enough path for the NFS socket ({})", far.display())) }
 }
 
 /// `umount`, then `umount -f`. `dir` must be one of our mount points (callers check).
@@ -186,12 +223,30 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)\n\
     }
 
     #[test]
-    fn mount_options_hide_the_mount_and_set_the_port() {
-        let o = options(51234);
-        for want in ["vers=3", "tcp", "port=51234", "mountport=51234", "nobrowse", "nolocks", "soft"] {
+    fn mount_options_hide_the_mount_and_use_a_unix_socket() {
+        let o = options("/h/remote/.state/ab.sock");
+        for want in ["vers=3", "proto=ticotsord", "port=/h/remote/.state/ab.sock", "mountport=/h/remote/.state/ab.sock", "nobrowse", "nolocks", "soft"] {
             assert!(o.split(',').any(|x| x == want), "{o} lacks {want}");
         }
+        assert!(!o.contains("tcp") && !o.contains("127.0.0.1"));
+        assert_eq!(spec("/h/s.sock"), "</h/s.sock>:/");
         assert!(NFS_TIMEO_TENTHS as u64 > super::super::supervisor::WAIT.as_secs() * 10);
+    }
+
+    #[test]
+    fn socket_paths_must_fit_and_survive_the_option_syntax() {
+        assert!(socket_path_fits(Path::new("/Users/me/Library/Application Support/herdr-app/remote/.state/dc85a9c0a807.sock")));
+        assert!(!socket_path_fits(Path::new(&format!("/{}/s.sock", "x".repeat(100)))));
+        assert!(!socket_path_fits(Path::new("/a,b/s.sock")));
+        assert!(!socket_path_fits(Path::new("/a:b/s.sock")));
+        assert!(!socket_path_fits(Path::new("/a <b>/s.sock")));
+        assert!(!socket_path_fits(Path::new("/a on b/s.sock")));
+        let base = Path::new("/b/remote");
+        assert_eq!(socket_path(base, "dc85a9c0a807feae6cc99c23924f7ab1").unwrap(), base.join(".state/dc85a9c0a807.sock"));
+        // Too long next to the state files: a private directory in the temporary files instead.
+        let long = PathBuf::from(format!("/{}", "x".repeat(90))).join("remote");
+        let far = socket_path(&long, "dc85a9c0a807feae6cc99c23924f7ab1").unwrap();
+        assert!(far.starts_with(std::env::temp_dir()) && socket_path_fits(&far), "{far:?}");
     }
 
     #[test]

@@ -5,7 +5,13 @@
 //! the first time an id is handed out. A rename re-points the old id at the new
 //! path so a file that is open keeps working. The path is the identity: SFTP v3
 //! offers no remote `dev:ino` to check against.
+//!
+//! An NFS file handle is the id plus a MAC of it under a secret that only this app
+//! knows (saved with the mount's state, see `access.rs`), so a handle cannot be made
+//! up from a machine id and a path. It carries no server start time: the same secret
+//! makes a restarted server accept the handles of the old one.
 
+use super::access::{Secret, same_bytes};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -14,7 +20,11 @@ use std::sync::Mutex;
 
 /// The id of the export's root directory.
 pub const ROOT: u64 = 1;
-const MAGIC: &[u8; 4] = b"HRF1";
+const MAGIC: &[u8; 4] = b"HRF2";
+/// Bytes of the MAC kept in a handle (128 bits).
+const TAG: usize = 16;
+/// Magic, id, tag.
+const HANDLE_LEN: usize = 4 + 8 + TAG;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BadHandle {
@@ -37,7 +47,7 @@ fn fnv(parts: &[&[u8]]) -> u64 {
 
 pub struct Inodes {
     machine_id: String,
-    export: u64,
+    secret: Secret,
     root: String,
     inner: Mutex<Inner>,
 }
@@ -50,7 +60,7 @@ struct Inner {
 
 impl Inodes {
     /// `state` is the table's file (created when missing); None keeps it in memory.
-    pub fn open(machine_id: &str, state: Option<PathBuf>, root: &str) -> std::io::Result<Inodes> {
+    pub fn open(machine_id: &str, state: Option<PathBuf>, root: &str, secret: Secret) -> std::io::Result<Inodes> {
         let mut by_id = HashMap::new();
         let mut by_path = HashMap::new();
         let mut lines = 0usize;
@@ -83,7 +93,7 @@ impl Inodes {
         }
         by_id.insert(ROOT, root.to_string());
         by_path.insert(root.to_string(), ROOT);
-        Ok(Inodes { machine_id: machine_id.to_string(), export: fnv(&[b"export", machine_id.as_bytes()]), root: root.to_string(), inner: Mutex::new(Inner { by_id, by_path, file }) })
+        Ok(Inodes { machine_id: machine_id.to_string(), secret, root: root.to_string(), inner: Mutex::new(Inner { by_id, by_path, file }) })
     }
 
     pub fn root(&self) -> &str {
@@ -144,20 +154,33 @@ impl Inodes {
         }
     }
 
-    /// The NFS file handle of an id. No server start time inside: a restarted server accepts it.
+    fn tag(&self, id: u64) -> [u8; 32] {
+        self.secret.mac(&[b"handle", self.machine_id.as_bytes(), &id.to_le_bytes()])
+    }
+
+    /// The NFS file handle of an id: magic, id, MAC.
     pub fn handle(&self, id: u64) -> Vec<u8> {
-        let mut h = Vec::with_capacity(20);
+        let mut h = Vec::with_capacity(HANDLE_LEN);
         h.extend_from_slice(MAGIC);
-        h.extend_from_slice(&self.export.to_le_bytes());
         h.extend_from_slice(&id.to_le_bytes());
+        h.extend_from_slice(&self.tag(id)[..TAG]);
         h
     }
 
     pub fn id_of_handle(&self, handle: &[u8]) -> Result<u64, BadHandle> {
-        if handle.len() != 20 || &handle[..4] != MAGIC || handle[4..12] != self.export.to_le_bytes() {
+        if handle.len() != HANDLE_LEN || &handle[..4] != MAGIC {
             return Err(BadHandle::Bad);
         }
-        Ok(u64::from_le_bytes(handle[12..20].try_into().unwrap()))
+        let id = u64::from_le_bytes(handle[4..12].try_into().unwrap());
+        if !same_bytes(&handle[12..], &self.tag(id)[..TAG]) {
+            return Err(BadHandle::Bad);
+        }
+        Ok(id)
+    }
+
+    /// Stable for a secret, so a listing started before a server restart can continue after it.
+    pub fn verifier(&self) -> [u8; 8] {
+        self.secret.mac(&[b"verifier", self.machine_id.as_bytes()])[..8].try_into().unwrap()
     }
 }
 
@@ -170,6 +193,10 @@ pub fn join(dir: &str, name: &str) -> String {
 mod tests {
     use super::*;
 
+    fn secret(n: u8) -> Secret {
+        Secret::from_bytes([n; 32])
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("herdr-inodes-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -178,9 +205,9 @@ mod tests {
 
     #[test]
     fn the_same_path_has_the_same_id_in_any_instance() {
-        let a = Inodes::open("machine-a", None, "/").unwrap();
-        let b = Inodes::open("machine-a", None, "/").unwrap();
-        let other = Inodes::open("machine-b", None, "/").unwrap();
+        let a = Inodes::open("machine-a", None, "/", secret(1)).unwrap();
+        let b = Inodes::open("machine-a", None, "/", secret(1)).unwrap();
+        let other = Inodes::open("machine-b", None, "/", secret(1)).unwrap();
         let id = a.id_for("/home/me/big.bin");
         assert_eq!(id, b.id_for("/home/me/big.bin"));
         assert_ne!(id, other.id_for("/home/me/big.bin"));
@@ -192,10 +219,10 @@ mod tests {
     #[test]
     fn ids_resolve_after_a_restart_through_the_saved_table() {
         let file = scratch("restart");
-        let first = Inodes::open("m", Some(file.clone()), "/").unwrap();
+        let first = Inodes::open("m", Some(file.clone()), "/", secret(1)).unwrap();
         let id = first.id_for("/srv/data/file.bin");
         drop(first);
-        let second = Inodes::open("m", Some(file.clone()), "/").unwrap();
+        let second = Inodes::open("m", Some(file.clone()), "/", secret(1)).unwrap();
         assert_eq!(second.path_of(id).as_deref(), Some("/srv/data/file.bin"));
         assert_eq!(second.id_for("/srv/data/file.bin"), id);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
@@ -204,7 +231,7 @@ mod tests {
     #[test]
     fn a_rename_keeps_old_ids_working_for_files_and_directories() {
         let file = scratch("rename");
-        let t = Inodes::open("m", Some(file.clone()), "/").unwrap();
+        let t = Inodes::open("m", Some(file.clone()), "/", secret(1)).unwrap();
         let dir = t.id_for("/a");
         let child = t.id_for("/a/b.txt");
         t.renamed("/a", "/z");
@@ -212,18 +239,18 @@ mod tests {
         assert_eq!(t.path_of(child).as_deref(), Some("/z/b.txt"));
         assert_eq!(t.id_for("/z/b.txt"), child);
         drop(t);
-        let again = Inodes::open("m", Some(file.clone()), "/").unwrap();
+        let again = Inodes::open("m", Some(file.clone()), "/", secret(1)).unwrap();
         assert_eq!(again.path_of(child).as_deref(), Some("/z/b.txt"));
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]
     fn handles_round_trip_and_reject_strangers() {
-        let t = Inodes::open("m", None, "/").unwrap();
-        let other = Inodes::open("other", None, "/").unwrap();
+        let t = Inodes::open("m", None, "/", secret(1)).unwrap();
+        let other = Inodes::open("other", None, "/", secret(1)).unwrap();
         let id = t.id_for("/x");
         let h = t.handle(id);
-        assert_eq!(h.len(), 20);
+        assert_eq!(h.len(), HANDLE_LEN);
         assert_eq!(t.id_of_handle(&h), Ok(id));
         assert_eq!(other.id_of_handle(&h), Err(BadHandle::Bad));
         assert_eq!(t.id_of_handle(&h[..10]), Err(BadHandle::Bad));
@@ -234,8 +261,50 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_needs_the_secret_and_cannot_be_made_from_the_id() {
+        let t = Inodes::open("m", None, "/", secret(1)).unwrap();
+        let rotated = Inodes::open("m", None, "/", secret(2)).unwrap();
+        let id = t.id_for("/x");
+        // The same machine and path under another secret: the old handle is dead.
+        assert_eq!(rotated.id_of_handle(&t.handle(id)), Err(BadHandle::Bad));
+        assert_eq!(rotated.id_of_handle(&t.handle(ROOT)), Err(BadHandle::Bad));
+        // The previous scheme: magic, hash of the export, id. And the same with a zero or copied tag.
+        let mut guessed = b"HRF1".to_vec();
+        guessed.extend_from_slice(&fnv(&[b"export", b"m"]).to_le_bytes());
+        guessed.extend_from_slice(&ROOT.to_le_bytes());
+        assert_eq!(t.id_of_handle(&guessed), Err(BadHandle::Bad));
+        for tag in [[0u8; TAG], [0xff; TAG]] {
+            let mut forged = MAGIC.to_vec();
+            forged.extend_from_slice(&ROOT.to_le_bytes());
+            forged.extend_from_slice(&tag);
+            assert_eq!(t.id_of_handle(&forged), Err(BadHandle::Bad));
+        }
+        // A real tag does not move to another id.
+        let mut moved = t.handle(id);
+        moved[4..12].copy_from_slice(&ROOT.to_le_bytes());
+        assert_eq!(t.id_of_handle(&moved), Err(BadHandle::Bad));
+        // Flipping any single bit anywhere is caught.
+        let good = t.handle(id);
+        for i in 0..good.len() * 8 {
+            let mut bad = good.clone();
+            bad[i / 8] ^= 1 << (i % 8);
+            assert_eq!(t.id_of_handle(&bad), Err(BadHandle::Bad), "bit {i}");
+        }
+        assert_ne!(t.verifier(), rotated.verifier());
+    }
+
+    #[test]
+    fn handles_are_the_same_in_a_new_instance_with_the_same_secret() {
+        let a = Inodes::open("m", None, "/", secret(7)).unwrap();
+        let b = Inodes::open("m", None, "/", secret(7)).unwrap();
+        let id = a.id_for("/x");
+        assert_eq!(a.handle(id), b.handle(id));
+        assert_eq!(a.verifier(), b.verifier());
+    }
+
+    #[test]
     fn a_hash_collision_moves_to_the_next_free_id() {
-        let t = Inodes::open("m", None, "/").unwrap();
+        let t = Inodes::open("m", None, "/", secret(1)).unwrap();
         let first = t.id_for("/one");
         t.inner.lock().unwrap().by_id.insert(first.wrapping_add(0), "/one".into());
         // Force a collision by planting another path on the id a new path would take.
@@ -256,7 +325,7 @@ mod tests {
             text.push_str(&format!("{:016x}\t/same\n", 1000 + (n % 2)));
         }
         std::fs::write(&file, text).unwrap();
-        let _ = Inodes::open("m", Some(file.clone()), "/").unwrap();
+        let _ = Inodes::open("m", Some(file.clone()), "/", secret(1)).unwrap();
         assert!(std::fs::read_to_string(&file).unwrap().lines().count() <= 3);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
