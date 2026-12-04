@@ -3716,6 +3716,13 @@ impl AppWindow {
                 };
                 self.answer(r);
             }
+            "remote.mount" | "remote.path" | "remote.status" | "remote.unmount" => {
+                let r = crate::remote_files::run(name, a, crate::remote_files::WINDOW_WAIT);
+                match r.get("error").and_then(Value::as_str) {
+                    Some(error) => self.fail(error),
+                    None => self.answer(Ok(r)),
+                }
+            }
             "browser.open" => {
                 let r = self.open_browser(a);
                 self.answer(r);

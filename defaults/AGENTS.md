@@ -831,6 +831,14 @@ The main ones:
   starting directory for tabs and right/down splits, with or without `argv`),
   `terminal.kill {terminal}` (ends the sub-agent tree, stopping at children with a
   pane or `herdr.space` label; core still applies parent-lifetime rules),
+  `remote.mount {machine}` (a machine's files as ordinary local paths for native
+  apps: mounted privately on first use, no Finder or /Volumes entry, no copies;
+  returns the private root), `remote.path {machine, path}` (the local path of a
+  file at an absolute path on the machine), `remote.status` (state per machine:
+  disconnected, connecting, connected or failed, mounted, bytes moved) and
+  `remote.unmount {machine}`; a mount that takes longer than a few seconds
+  answers "still connecting", call again; needs a build with the remote-files
+  feature (macOS), else they fail with "not available in this build",
   `browser.open {url, place?}` (a web page as a pane: place "tab", or "right"
   (default) / "down" of the focused pane; a url without a scheme gets https://;
   needs a build with the browser feature, else it fails with "browser not

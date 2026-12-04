@@ -42,6 +42,19 @@ fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
         return;
     }
     let reply = match serde_json::from_str::<Value>(&line) {
+        // Remote file commands wait on ssh and mounts: answered here, so the window keeps painting.
+        Ok(cmd) if cmd.get("do").and_then(Value::as_str).is_some_and(crate::remote_files::is_remote_command) => {
+            let name = cmd["do"].as_str().unwrap_or_default();
+            let args = cmd.get("args").cloned().unwrap_or(Value::Null);
+            match crate::commands::find(name) {
+                Some(command) => match crate::commands::validate_args(command, &args).map(|()| crate::commands::missing(command, &args)) {
+                    Err(error) => json!({ "error": error }),
+                    Ok(Some(arg)) => json!({ "error": format!("{name} needs {arg}") }),
+                    Ok(None) => crate::remote_files::run(name, &args, crate::remote_files::CONTROL_WAIT),
+                },
+                None => json!({ "error": format!("unknown command {name:?}") }),
+            }
+        }
         Ok(cmd) => {
             let timeout = Duration::from_secs(if cmd.get("shot").is_some() { 30 } else { 5 });
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();

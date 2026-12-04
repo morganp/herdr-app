@@ -182,6 +182,37 @@ Load a web address in a browser pane (default: the focused pane). A url without 
 | `url` | no |
 | `pane` | no |
 
+## `remote.mount`
+
+Make a machine's files reachable as local paths for native apps (`hc machine ls`), mounting them privately on first use: no Finder or /Volumes entry, no copies; only the bytes an app touches cross the network. Returns the private root path. Calling it again returns the same path. Needs a build with the remote-files feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `machine` | yes |
+
+## `remote.path`
+
+The local path of a file on a machine (an absolute path there), mounting the machine first when needed. Hand it to a native app. Needs a build with the remote-files feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `machine` | yes |
+| `path` | yes |
+
+## `remote.status`
+
+State of every machine's remote files: disconnected, connecting, connected or failed (with the last error), whether it is mounted, its private path, and the bytes moved. Machines never used are idle. Needs a build with the remote-files feature (macOS).
+
+No arguments.
+
+## `remote.unmount`
+
+Unmount a machine's remote files and disconnect. They also unmount when Herdr quits and when the machine is removed. Needs a build with the remote-files feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `machine` | yes |
+
 ## `terminal.keep`
 
 Give a running terminal without a pane (a sub-agent) a pane: a new tab, or "right"/"down".

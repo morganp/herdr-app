@@ -20,6 +20,9 @@ mod mirror;
 mod mirror_sync;
 mod place;
 mod persist;
+mod remote_files;
+#[cfg(all(feature = "remote-files", target_os = "macos"))]
+mod remote_fs;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod macos;
@@ -197,6 +200,7 @@ fn main() {
     if let Ok(core) = &core {
         update::after_update(core.clone());
     }
+    remote_files::start();
     update::start();
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
@@ -233,6 +237,7 @@ fn main() {
                         });
                     }
                 }
+                remote_files::quit();
                 mods::finish_shared();
                 telemetry::quit();
                 let _ = update::apply();
