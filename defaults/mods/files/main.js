@@ -1,7 +1,8 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, openOverlay, home, notify } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, openOverlay } from "herdr";
+import { openNative, isBinaryName } from "./native.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -45,40 +46,6 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
     return scan;
   }
   return null;
-}
-
-const sq = x => `'${String(x).replace(/'/g, `'\\''`)}'`;
-// Opens a file in its native app. A remote file is first copied to a local cache with `hc exec cat`.
-// A remote file as a local path through the remote-files mount: reads and writes go to the machine
-// in place, and only the bytes an app touches cross the network. Null when this build has no remote-files.
-async function mountedPath(on, path) {
-  for (let i = 0; i < 8; i++) {
-    let r;
-    try { r = await exec("herdr-app", ["do", "remote.path", JSON.stringify({ machine: on, path })]); }
-    catch { return null; }
-    let out = null;
-    try { out = JSON.parse(r.stdout); } catch {}
-    if (out?.path) return out.path;
-    if (out?.state !== "connecting") return null;
-    await exec("sleep", ["1"]);
-  }
-  return null;
-}
-
-async function openNative(path, name, on) {
-  try {
-    let local = path;
-    const mounted = on ? await mountedPath(on, path) : null;
-    if (mounted) local = mounted;
-    else if (on) {
-      const dir = `${home()}/Library/Caches/herdr-open/${on}${path.replace(/\/[^/]*$/, "")}`;
-      local = `${dir}/${name}`;
-      const r = await exec("sh", ["-c", `mkdir -p ${sq(dir)} && "$HOME/.local/bin/hc" exec --on ${sq(on)} --timeout 600 cat ${sq(path)} > ${sq(local + ".part")} && mv ${sq(local + ".part")} ${sq(local)}`], { timeout: 600000 });
-      if (r.code !== 0) throw new Error(r.stderr || "Download from remote failed");
-    }
-    const r = await exec(window()?.platform === "macos" ? "open" : "xdg-open", [local]);
-    if (r.code !== 0) throw new Error(r.stderr || "open failed");
-  } catch (e) { notify({ title: "Cannot open file", body: String(e.message ?? e), level: "error" }); }
 }
 
 function location() {
@@ -269,6 +236,8 @@ export default class Files extends View {
   }
 
   show(path, cx) {
+    // Binary formats (a PDF, an image) have no text preview: hand them to their native app.
+    if (path && cx && isBinaryName(path)) { openNative(under(this.root, path), path.split("/").pop(), this.on); return; }
     this.code?.release(); this.code = null; this.file = path; this.fileError = null;
     if (!path || !cx) return;
     const context = this.context, root = this.root, on = this.on;
@@ -277,7 +246,7 @@ export default class Files extends View {
         const text = await readTextFile(under(root, path), { on });
         if (this.file !== path || !this.current(context)) return;
         if (text === null) { this.fileError = "This file is no longer available"; return; }
-        if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
+        if (text.includes("\0")) { this.show(null); openNative(under(root, path), path.split("/").pop(), on); return; }
         const t = theme(), ext = path.includes(".") ? path.split(".").pop() : "txt";
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
@@ -366,9 +335,15 @@ export default class Files extends View {
         .on_click((e, cx) => {
           this.sel = path; this.handle.focus();
           if (e.click_count >= 2) {
+            this.pendingPreview = null;
             if (entry.dir) this.enter(path, cx); else openNative(under(this.root, path), entry.name, this.on);
           } else if (entry.dir) this.toggle(path, cx);
-          else cx.notify();
+          else {
+            // A single click previews, but a second click inside the delay is a double click and opens natively.
+            const token = this.pendingPreview = Symbol();
+            cx.notify();
+            cx.timer.after(300, cx => { if (this.pendingPreview === token) { this.pendingPreview = null; this.show(path, cx); } });
+          }
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.sel = path; cx.notify(); openOverlay({ mod: "files-menu", kind: "popup", width: 240, height: entry.dir ? 110 : 380, props: { path: under(this.root, path), name: entry.name, dir: entry.dir, on: this.on } }); })
         .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
