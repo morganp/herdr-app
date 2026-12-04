@@ -150,7 +150,7 @@ fn session() {
     let t = Instant::now();
     let (r, took) = pread(&big, MID + 123 * 4096, 4096);
     let read_ok = r.as_ref().map(|d| d.len() == 4096).unwrap_or(false);
-    let w = big.write_all_at(b"DURING_OUTAGE", 800_000_000);
+    let w = big.write_all_at(b"DURING_OUTAGE", 800_000_000).and_then(|()| big.sync_all());
     let write_took = t.elapsed();
     let kills = kills.join().unwrap();
     report("a", format!("outage 4 s ({kills} ssh kills): read issued at +0.5 s returned after {} ms ok={read_ok}; write ok={} total {} ms", took.as_millis(), w.is_ok(), write_took.as_millis()));
@@ -160,10 +160,14 @@ fn session() {
     report("a", format!("remote sees: {:?}", remote(&format!("dd if={dir}/big.bin bs=1 skip=800000000 count=13 2>/dev/null")).trim()));
 
     // (b) an outage longer than the wait bound returns EIO, and the next call recovers.
-    let kills = outage(38);
+    for i in 0..20 {
+        let _ = pread(&big, MID + (i + 1) * 65536, 4096);
+    }
+    let secs: u64 = env("HRF_OUTAGE", "38").parse().unwrap();
+    let kills = outage(secs);
     std::thread::sleep(Duration::from_millis(300));
     let (r, took) = pread(&big, MID + 999 * 4096, 4096);
-    report("b", format!("read during a 38 s outage: {} after {} ms", match &r { Ok(d) => format!("ok {} B", d.len()), Err(e) => format!("error {e} (os error {:?})", e.raw_os_error()) }, took.as_millis()));
+    report("b", format!("read during a {secs} s outage: {} after {} ms", match &r { Ok(d) => format!("ok {} B", d.len()), Err(e) => format!("error {e} (os error {:?})", e.raw_os_error()) }, took.as_millis()));
     let waited = kills.join().unwrap();
     let t = Instant::now();
     let (r, took) = pread(&big, MID + 1000 * 4096, 4096);
@@ -183,6 +187,26 @@ fn session() {
     let t = Instant::now();
     files.shutdown();
     report("d", format!("shutdown {} ms; mount output now {:?}; dir exists: {}; /Volumes unchanged: {}", t.elapsed().as_millis(), mount_lines(), root.exists(), volumes() == volumes_before));
+}
+
+/// Only check (b): a read during an outage longer than the wait bound.
+fn long_outage() {
+    let files = files();
+    let root = files.mount_blocking(&machine(), Duration::from_secs(40)).expect("mount");
+    let big = std::fs::File::open(root.join("big.bin")).unwrap();
+    for i in 0..20 {
+        let _ = pread(&big, MID + (i + 1) * 65536, 4096);
+    }
+    let secs: u64 = env("HRF_OUTAGE", "38").parse().unwrap();
+    let kills = outage(secs);
+    std::thread::sleep(Duration::from_millis(300));
+    let (r, took) = pread(&big, MID + 999 * 4096, 4096);
+    report("b", format!("read during a {secs} s outage: {} after {} ms", match &r { Ok(d) => format!("ok {} B", d.len()), Err(e) => format!("error {e} (os error {:?})", e.raw_os_error()) }, took.as_millis()));
+    kills.join().unwrap();
+    let (r, took) = pread(&big, MID, 17);
+    report("b", format!("next read: marker ok={} {} ms", r.map(|d| d == MARK_MID).unwrap_or(false), took.as_millis()));
+    drop(big);
+    files.shutdown();
 }
 
 /// Mounts and waits to be killed (SIGKILL) by the harness.
@@ -214,10 +238,12 @@ fn recover() {
 }
 
 fn main() {
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_env("HRF_LOG").unwrap_or_else(|_| "warn".into())).with_target(false).init();
     match std::env::args().nth(1).as_deref() {
         Some("setup") => setup(),
         Some("session") => session(),
         Some("hold") => hold(),
+        Some("long") => long_outage(),
         Some("recover") => recover(),
         Some("teardown") => teardown(),
         _ => eprintln!("usage: remote_fs_check setup | session | hold | recover | teardown"),

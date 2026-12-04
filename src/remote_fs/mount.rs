@@ -81,7 +81,7 @@ pub fn is_mounted(dir: &Path) -> bool {
 }
 
 pub fn options(port: u16) -> String {
-    format!("vers=3,tcp,port={port},mountport={port},nolocks,nobrowse,noresvport,soft,timeo={NFS_TIMEO_TENTHS},retrans=1")
+    format!("vers=3,tcp,port={port},mountport={port},nolocks,nobrowse,noresvport,soft,dumbtimer,timeo={NFS_TIMEO_TENTHS},retrans=3")
 }
 
 /// `mount_nfs` as the normal user on a directory the user owns; `nobrowse` keeps it out of Finder and /Volumes.

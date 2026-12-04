@@ -140,12 +140,13 @@ impl Supervisor {
                 return Some(live);
             }
             let left = deadline.checked_duration_since(Instant::now())?;
+            // Ring again every `min_gap` while waiting: an attempt may have just failed into a long backoff.
             self.poke.notify_one();
             let mut stopped = self.stop.subscribe();
             tokio::select! {
                 changed = rx.changed() => if changed.is_err() { return None },
                 _ = stopped.wait_for(|s| *s) => return None,
-                _ = tokio::time::sleep(left) => return None,
+                _ = tokio::time::sleep(left.min(self.cfg.min_gap)) => {}
             }
         }
     }

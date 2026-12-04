@@ -49,10 +49,12 @@ include it alone.
 The app has no async runtime (std threads and GPUI executors). `remote_fs`
 owns one lazily created multi-thread tokio runtime (2 workers, threads named
 `herdr-remote-fs`), created at the first `remote.mount`, never at app start.
-Commands call a blocking facade that waits on the runtime with a timeout; the
-window thread never runs filesystem work. A mount that takes longer than the
-command's wait keeps going in the background and the command reports
-`connecting`; calling it again returns the result.
+Commands call a blocking facade that waits on the runtime with a timeout. Calls
+on the control socket (`herdr-app do`) are answered on the socket's own thread
+and wait up to 4 s; calls from the window thread (keys, mods) wait 1 s, so a slow
+first connection never freezes painting for long. A mount that takes longer keeps
+going in the background and the command reports `connecting`; calling it again
+returns the result. Filesystem work itself always runs on the runtime.
 
 ## Connection supervisor (one per machine)
 
@@ -73,6 +75,9 @@ Disconnected --start--> Connecting --ok--> Connected
 - Dead link detection: ssh `ServerAliveInterval=5`, `ServerAliveCountMax=3`,
   `ConnectTimeout=10`, `BatchMode=yes`; an SFTP request timeout of 15 s; an
   SFTP keepalive (`realpath .`) every 10 s that must answer within 10 s.
+- A waiting operation also rings the supervisor every second, which cuts a long
+  backoff short (attempts are never closer than 1 s), so recovery after an outage
+  takes about a second, not the backoff.
 - Operations wait. `Supervisor::run` takes the operation and whether it is
   idempotent. With no live connection it waits up to `WAIT` (30 s) for one,
   then fails with EIO. If the link breaks during the operation:
@@ -124,7 +129,7 @@ Disconnected --start--> Connecting --ok--> Connected
 
 ## Security
 
-- Bound to `127.0.0.1` only, ephemeral port, plus `/remote` is `0700`, so other
+- Bound to `127.0.0.1` only, on an ephemeral port. `remote/` is `0700`, so other
   users cannot reach the mount through the filesystem.
 - NFSv3 AUTH_SYS has no authentication, and `nfsserve` exposes neither the
   peer's uid nor an accept hook. A local process that finds the port can talk
@@ -138,14 +143,23 @@ Disconnected --start--> Connecting --ok--> Connected
 | Failure | Behavior |
 |---|---|
 | Network drop shorter than 30 s | Operations wait, then proceed. |
-| Drop longer than 30 s | Waiting operations get EIO; the next operation waits again and recovers if the link is back. |
+| Drop longer than 30 s | The server answers EIO after 30 s. The macOS NFS client asks again, so an application usually only sees a long wait; after about 70 s it gives up with ETIMEDOUT (errno 60), measured, not EIO. The next operation waits again and recovers once the link is back. |
 | ssh child killed | Detected at once (child exit), reconnect with backoff. |
 | Half-open link | ssh keepalive, request timeout or SFTP keepalive marks it lost within about 15 to 30 s. |
 | Write interrupted | Re-sent at the same offset (idempotent). |
 | create/rename/remove interrupted | EIO (unknown outcome). |
 | herdr-app killed | Mount left hung; the next start unmounts and removes it. |
-| NFS client gives up first | `soft` mount returns EIO to the app; `timeo`/`retrans` are set longer than `WAIT`. |
+| NFS client gives up first | `soft` mount: `timeo=400,retrans=3,dumbtimer`. With a lower `retrans` the client gave up after 13 to 16 s, before the server's bound. |
 | Machine removed | Unmounted; operations after that fail. |
+
+## Durability and caching
+
+Writes are acknowledged to the NFS client after the SFTP write returned (the
+`nfsserve` crate replies FILE_SYNC and has no COMMIT), so data is in the remote
+machine's page cache, not fsynced to its disk. The server keeps attributes for
+1 s and a directory listing for 2 s; SFTP handles are cached per path and
+reopened after 5 s idle (so a file replaced on the machine is not read through
+the old inode for long).
 
 ## Not in this step
 
