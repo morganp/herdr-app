@@ -111,15 +111,32 @@ fn is_mounted_untouched(dir: &Path) -> bool {
     list().iter().any(|e| e.path == dir || e.path == real)
 }
 
-/// For a mount that stopped answering: `umount -f` (a plain `umount` waits for the busy mount).
-/// `dir` must be one of our mount points (callers check). Touches nothing inside `dir`.
+/// For a mount that stopped answering: the `unmount(2)` call with `MNT_FORCE`, on a thread that
+/// is abandoned after the timeout. The `/sbin/umount` tool is not used here: it looks at the mount
+/// point first (a `stat` that blocks on the very mount that hangs), measured to run past 20 s on
+/// a wedged mount, while the call itself took under a second. `dir` must be one of our mount
+/// points (callers check). Nothing inside `dir` is touched.
 pub fn force_unmount(dir: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
     if !is_mounted_untouched(dir) {
         return Ok(());
     }
-    let dir_s = dir.to_str().ok_or("the mount path is not UTF-8")?;
-    let done = run(UMOUNT, &["-f", dir_s], COMMAND_TIMEOUT)?;
-    if is_mounted_untouched(dir) { Err(format!("umount -f failed: {}", done.stderr)) } else { Ok(()) }
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| "the mount path has a NUL")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("herdr-force-umount".into())
+        .spawn(move || {
+            // SAFETY: `path` is a NUL terminated string that lives for the call.
+            let rc = unsafe { libc::unmount(path.as_ptr(), libc::MNT_FORCE) };
+            let _ = tx.send(if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) });
+        })
+        .map_err(|e| format!("cannot start a thread: {e}"))?;
+    match rx.recv_timeout(COMMAND_TIMEOUT) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("forced unmount failed: {e}")),
+        Err(_) => return Err(format!("forced unmount did not finish in {} s", COMMAND_TIMEOUT.as_secs())),
+    }
+    if is_mounted_untouched(dir) { Err("still mounted after a forced unmount".into()) } else { Ok(()) }
 }
 
 /// A `sockaddr_un` holds 103 bytes of path, and the path travels inside a comma separated
