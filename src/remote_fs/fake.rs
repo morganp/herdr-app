@@ -181,10 +181,26 @@ impl Backend for FakeBackend {
 
     async fn rename(&self, from: &str, to: &str) -> Res<()> {
         let mut g = self.gate()?;
-        let moved: Vec<String> = g.nodes.keys().filter(|k| *k == from || k.starts_with(&format!("{from}/"))).cloned().collect();
-        if moved.is_empty() {
+        let Some(source) = g.nodes.get(from).cloned() else { return Err(FsError::Errno(Errno::NoEnt)) };
+        if from == to {
+            return Ok(());
+        }
+        let below = |dir: &str, k: &String| k.starts_with(&format!("{dir}/"));
+        if matches!(source, Node::Dir { .. }) && to.starts_with(&format!("{from}/")) {
+            return Err(FsError::Errno(Errno::Inval));
+        }
+        if !matches!(g.nodes.get(&parent(to)), Some(Node::Dir { .. })) {
             return Err(FsError::Errno(Errno::NoEnt));
         }
+        // POSIX: a target is replaced, with the type rules.
+        match (&source, g.nodes.get(to)) {
+            (Node::Dir { .. }, Some(Node::Dir { .. })) if g.nodes.keys().any(|k| below(to, k)) => return Err(FsError::Errno(Errno::NotEmpty)),
+            (Node::Dir { .. }, Some(Node::File { .. } | Node::Link(_))) => return Err(FsError::Errno(Errno::NotDir)),
+            (Node::File { .. } | Node::Link(_), Some(Node::Dir { .. })) => return Err(FsError::Errno(Errno::IsDir)),
+            _ => {}
+        }
+        g.nodes.remove(to);
+        let moved: Vec<String> = g.nodes.keys().filter(|k| *k == from || below(from, k)).cloned().collect();
         for old in moved {
             let node = g.nodes.remove(&old).unwrap();
             g.nodes.insert(format!("{to}{}", &old[from.len()..]), node);

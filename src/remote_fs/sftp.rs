@@ -5,6 +5,7 @@ use super::backend::*;
 use async_trait::async_trait;
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::extensions;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -132,19 +133,24 @@ impl Connector for SftpConnector {
         };
         let init = tokio::select! {
             r = tokio::time::timeout(INIT_WITHIN, sftp.init()) => match r {
-                Ok(Ok(_)) => Ok(()),
+                Ok(Ok(version)) => Ok(version),
                 Ok(Err(e)) => Err(format!("sftp did not start: {e}")),
                 Err(_) => Err("ssh did not answer in time".to_string()),
             },
             status = child.wait() => Err(format!("ssh exited at start: {}", status.map_or_else(|e| e.to_string(), |s| s.to_string()))),
         };
-        if let Err(e) = init {
-            let _ = child.start_kill();
-            // Let the stderr reader see the last line ssh printed.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            return Err(why(&tail, e));
-        }
-        let backend = Arc::new(SftpBackend { sftp: Arc::new(sftp), handles: Mutex::new(HashMap::new()), counters: self.counters.clone() });
+        let version = match init {
+            Ok(version) => version,
+            Err(e) => {
+                let _ = child.start_kill();
+                // Let the stderr reader see the last line ssh printed.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                return Err(why(&tail, e));
+            }
+        };
+        // OpenSSH's sftp-server lists its extensions in the version reply; the overwrite rename is one.
+        let posix_rename = version.extensions.contains_key(extensions::POSIX_RENAME);
+        let backend = Arc::new(SftpBackend { sftp: Arc::new(sftp), handles: Mutex::new(HashMap::new()), counters: self.counters.clone(), posix_rename });
         let (lost_tx, lost_rx) = oneshot::channel::<String>();
         let watched = backend.clone();
         let target = self.target.clone();
@@ -184,6 +190,8 @@ struct Cached {
 
 pub struct SftpBackend {
     sftp: Arc<RawSftpSession>,
+    /// The server offers `posix-rename@openssh.com` (an atomic rename that replaces the target).
+    posix_rename: bool,
     handles: Mutex<HashMap<String, Cached>>,
     counters: Arc<Counters>,
 }
@@ -231,6 +239,23 @@ fn attr_of(a: &FileAttributes) -> Attr {
     Attr { kind, size: a.size.unwrap_or(0), mode: a.permissions.unwrap_or(0o644) & 0o7777, atime: a.atime.unwrap_or(0), mtime: a.mtime.unwrap_or(0) }
 }
 
+/// The errno of a refused rename, from what is at the target. `target` is (is a directory,
+/// is empty when both are directories). Without `posix_rename` an existing target is `Exist`:
+/// a plain SFTP rename never replaces it, and the client is told so instead of getting a
+/// delete followed by a rename.
+fn classify_rename(source_is_dir: bool, target: Option<(bool, Option<bool>)>, posix_rename: bool) -> Option<Errno> {
+    let (target_is_dir, empty) = target?;
+    if !posix_rename {
+        return Some(Errno::Exist);
+    }
+    match (source_is_dir, target_is_dir) {
+        (true, false) => Some(Errno::NotDir),
+        (false, true) => Some(Errno::IsDir),
+        (true, true) if empty == Some(false) => Some(Errno::NotEmpty),
+        _ => None,
+    }
+}
+
 impl SftpBackend {
     async fn lstat_raw(&self, path: &str) -> Result<FileAttributes, SftpError> {
         Ok(self.sftp.lstat(path).await?.attrs)
@@ -245,6 +270,15 @@ impl SftpBackend {
                 let _ = self.sftp.close(c.handle).await;
             }
         }
+    }
+
+    /// SFTP answers every refused rename with "failure". Looks at the target to say which errno
+    /// a POSIX `rename` would have given; None when it cannot tell.
+    async fn why_rename_failed(&self, source: &FileAttributes, to: &str) -> Option<FsError> {
+        let target = self.lstat_raw(to).await.ok()?;
+        let target_empty = if target.is_dir() && source.is_dir() { self.readdir(to).await.ok().map(|l| l.is_empty()) } else { None };
+        let errno = classify_rename(source.is_dir(), Some((target.is_dir(), target_empty)), self.posix_rename)?;
+        Some(FsError::Errno(errno))
     }
 
     /// An open handle for `path`, cached. Opens read-write when allowed, else read-only.
@@ -396,11 +430,26 @@ impl Backend for SftpBackend {
     }
 
     async fn rename(&self, from: &str, to: &str) -> Res<()> {
+        let source = self.lstat_raw(from).await.map_err(map_err)?;
+        if from == to {
+            // POSIX: renaming a file onto itself succeeds and changes nothing.
+            return Ok(());
+        }
+        if source.is_dir() && to.starts_with(&format!("{from}/")) {
+            return Err(FsError::Errno(Errno::Inval));
+        }
         self.forget(from).await;
         self.forget(to).await;
-        match self.sftp.posix_rename(from, to).await {
+        let done = if self.posix_rename {
+            self.sftp.posix_rename(from, to).await
+        } else {
+            // No overwrite without the extension. A plain SFTP rename fails when the target exists;
+            // it is never emulated with delete-then-rename (that has a window with no file at all).
+            self.sftp.rename(from, to).await
+        };
+        match done {
             Ok(_) => Ok(()),
-            Err(SftpError::Status(s)) if s.status_code == StatusCode::OpUnsupported => self.sftp.rename(from, to).await.map_err(map_err).map(|_| ()),
+            Err(e) if failure(&e) => Err(self.why_rename_failed(&source, to).await.unwrap_or_else(|| map_err(e))),
             Err(e) => Err(map_err(e)),
         }
     }
@@ -433,5 +482,28 @@ impl Backend for SftpBackend {
     async fn readlink(&self, path: &str) -> Res<String> {
         let names = self.sftp.readlink(path).await.map_err(map_err)?;
         names.files.first().map(|f| f.filename.to_string()).ok_or(FsError::Errno(Errno::Io))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_rename_gets_the_errno_posix_would_give() {
+        // File over directory, directory over file, directory over a full directory.
+        assert_eq!(classify_rename(false, Some((true, None)), true), Some(Errno::IsDir));
+        assert_eq!(classify_rename(true, Some((false, None)), true), Some(Errno::NotDir));
+        assert_eq!(classify_rename(true, Some((true, Some(false))), true), Some(Errno::NotEmpty));
+        // Directory over an empty directory is allowed by POSIX: a refusal then has another cause.
+        assert_eq!(classify_rename(true, Some((true, Some(true))), true), None);
+        assert_eq!(classify_rename(false, None, true), None);
+    }
+
+    #[test]
+    fn without_the_extension_an_existing_target_is_exist() {
+        assert_eq!(classify_rename(false, Some((false, None)), false), Some(Errno::Exist));
+        assert_eq!(classify_rename(true, Some((true, Some(true))), false), Some(Errno::Exist));
+        assert_eq!(classify_rename(false, None, false), None);
     }
 }

@@ -298,11 +298,16 @@ impl NFSFileSystem for RemoteNfs {
         let to = join(&self.path(to_dir)?, name_of(to)?);
         let (f, t) = (&from, &to);
         self.sup.run(Idem::Once, |b| async move { b.rename(f, t).await }).await.map_err(status)?;
-        // Ids that were open under the old name follow the file.
-        let replaced = self.ids.id_for(&to);
+        if from == to {
+            return Ok(());
+        }
+        // A file or directory that the rename replaced is over: its ids are dead (STALE for a
+        // client that still holds the handle). Then the ids that were open under the old name follow.
+        let replaced = self.ids.end(&to);
         self.ids.renamed(&from, &to);
         self.attrs.lock().unwrap().clear();
-        self.after_change(&[replaced, from_dir, to_dir]);
+        self.after_change(&[from_dir, to_dir]);
+        self.after_change(&replaced);
         Ok(())
     }
 
@@ -437,6 +442,66 @@ mod tests {
         // The old handle still reaches the file under its new name.
         assert_eq!(nfs.read(id, 0, 4).await.unwrap().0, b"01XX");
         assert!(matches!(nfs.lookup(ROOT, &n("doc.txt")).await, Err(nfsstat3::NFS3ERR_NOENT)));
+        sup.stop();
+    }
+
+    #[tokio::test]
+    async fn rename_over_replaces_the_target_and_kills_its_handle() {
+        let fs = FakeFs::new();
+        fs.put("/doc.txt", b"old bytes");
+        fs.put("/doc.tmp", b"new bytes!");
+        let (_c, sup, nfs) = serve(&fs, None).await;
+        let old = nfs.lookup(ROOT, &n("doc.txt")).await.unwrap();
+        let new = nfs.lookup(ROOT, &n("doc.tmp")).await.unwrap();
+        let (old_fh, new_fh) = (nfs.id_to_fh(old), nfs.id_to_fh(new));
+        nfs.rename(ROOT, &n("doc.tmp"), ROOT, &n("doc.txt")).await.unwrap();
+        assert_eq!(fs.contents("/doc.txt"), b"new bytes!");
+        assert!(!fs.exists("/doc.tmp"));
+        // The replaced file's handle is stale (never the new file's bytes); the moved file's follows it.
+        assert!(matches!(nfs.getattr(old).await, Err(nfsstat3::NFS3ERR_STALE)));
+        assert!(matches!(nfs.read(old, 0, 4).await, Err(nfsstat3::NFS3ERR_STALE)));
+        assert!(matches!(nfs.write(old, 0, b"x").await, Err(nfsstat3::NFS3ERR_STALE)));
+        assert!(matches!(nfs.fh_to_id(&old_fh), Ok(i) if i == old));
+        assert_eq!(nfs.read(nfs.fh_to_id(&new_fh).unwrap(), 0, 3).await.unwrap().0, b"new");
+        assert_eq!(nfs.lookup(ROOT, &n("doc.txt")).await.unwrap(), new);
+        // Over itself: nothing changes and nothing dies.
+        nfs.rename(ROOT, &n("doc.txt"), ROOT, &n("doc.txt")).await.unwrap();
+        assert_eq!(nfs.read(new, 0, 3).await.unwrap().0, b"new");
+        sup.stop();
+    }
+
+    #[tokio::test]
+    async fn rename_follows_the_posix_type_rules() {
+        let fs = FakeFs::new();
+        fs.put("/f", b"f");
+        fs.mkdirs("/d");
+        fs.mkdirs("/full");
+        fs.put("/full/x", b"x");
+        fs.mkdirs("/empty");
+        fs.mkdirs("/e2");
+        fs.mkdirs("/sub");
+        let (_c, sup, nfs) = serve(&fs, None).await;
+        let r = |from: &'static str, to: &'static str| {
+            let nfs = nfs.clone();
+            async move { nfs.rename(ROOT, &n(from), ROOT, &n(to)).await }
+        };
+        assert!(matches!(r("f", "d").await, Err(nfsstat3::NFS3ERR_ISDIR)));
+        assert!(matches!(r("d", "f").await, Err(nfsstat3::NFS3ERR_NOTDIR)));
+        assert!(matches!(r("d", "full").await, Err(nfsstat3::NFS3ERR_NOTEMPTY)));
+        assert!(matches!(r("nope", "f").await, Err(nfsstat3::NFS3ERR_NOENT)));
+        // A directory goes over an empty one.
+        let dir_id = nfs.lookup(ROOT, &n("d")).await.unwrap();
+        assert!(matches!(r("d", "empty").await, Ok(())));
+        assert!(!fs.exists("/d") && fs.exists("/empty"));
+        assert_eq!(nfs.lookup(ROOT, &n("empty")).await.unwrap(), dir_id);
+        // Across directories, over a file.
+        fs.put("/sub/g", b"gg");
+        let sub = nfs.lookup(ROOT, &n("sub")).await.unwrap();
+        assert!(matches!(nfs.rename(sub, &n("g"), ROOT, &n("f")).await, Ok(())));
+        assert_eq!(fs.contents("/f"), b"gg");
+        // Into itself.
+        assert!(matches!(nfs.rename(ROOT, &n("sub"), sub, &n("inside")).await, Err(nfsstat3::NFS3ERR_INVAL)));
+        let _ = r;
         sup.stop();
     }
 

@@ -6,13 +6,17 @@
 //! path so a file that is open keeps working. The path is the identity: SFTP v3
 //! offers no remote `dev:ino` to check against.
 //!
+//! A rename that replaces a file ends the replaced file: its id is dead (a line with an empty
+//! path in the table), so a client that still holds its handle gets `STALE`, never the bytes of
+//! the file that now has that name. A dead id is not handed out again.
+//!
 //! An NFS file handle is the id plus a MAC of it under a secret that only this app
 //! knows (saved with the mount's state, see `access.rs`), so a handle cannot be made
 //! up from a machine id and a path. It carries no server start time: the same secret
 //! makes a restarted server accept the handles of the old one.
 
 use super::access::{Secret, same_bytes};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -55,6 +59,8 @@ pub struct Inodes {
 struct Inner {
     by_id: HashMap<u64, String>,
     by_path: HashMap<String, u64>,
+    /// Ids that ended (replaced by a rename). Never reused.
+    dead: HashSet<u64>,
     file: Option<File>,
 }
 
@@ -63,6 +69,7 @@ impl Inodes {
     pub fn open(machine_id: &str, state: Option<PathBuf>, root: &str, secret: Secret) -> std::io::Result<Inodes> {
         let mut by_id = HashMap::new();
         let mut by_path = HashMap::new();
+        let mut dead = HashSet::new();
         let mut lines = 0usize;
         let mut file = None;
         if let Some(path) = &state {
@@ -74,17 +81,25 @@ impl Inodes {
                     lines += 1;
                     let Some((id, p)) = line.split_once('\t') else { continue };
                     let Ok(id) = u64::from_str_radix(id, 16) else { continue };
-                    by_id.insert(id, p.to_string());
+                    if p.is_empty() {
+                        by_id.remove(&id);
+                        dead.insert(id);
+                    } else {
+                        by_id.insert(id, p.to_string());
+                    }
                 }
                 for (id, p) in &by_id {
                     by_path.entry(p.clone()).or_insert(*id);
                 }
             }
-            if lines > by_id.len() * 2 + 100 {
+            if lines > (by_id.len() + dead.len()) * 2 + 100 {
                 let tmp = path.with_extension("tmp");
                 let mut out = File::create(&tmp)?;
                 for (id, p) in &by_id {
                     writeln!(out, "{id:016x}\t{p}")?;
+                }
+                for id in &dead {
+                    writeln!(out, "{id:016x}\t")?;
                 }
                 drop(out);
                 std::fs::rename(&tmp, path)?;
@@ -93,7 +108,7 @@ impl Inodes {
         }
         by_id.insert(ROOT, root.to_string());
         by_path.insert(root.to_string(), ROOT);
-        Ok(Inodes { machine_id: machine_id.to_string(), secret, root: root.to_string(), inner: Mutex::new(Inner { by_id, by_path, file }) })
+        Ok(Inodes { machine_id: machine_id.to_string(), secret, root: root.to_string(), inner: Mutex::new(Inner { by_id, by_path, dead, file }) })
     }
 
     pub fn root(&self) -> &str {
@@ -110,6 +125,10 @@ impl Inodes {
         loop {
             if id <= ROOT {
                 id = id.wrapping_add(2);
+            }
+            if g.dead.contains(&id) {
+                id = id.wrapping_add(1);
+                continue;
             }
             match g.by_id.get(&id) {
                 None => break,
@@ -141,6 +160,26 @@ impl Inodes {
             }
             Self::record(&mut g, id, &path);
         }
+    }
+
+    /// Ends every id at or below `path` (a file or directory a rename just replaced). Their
+    /// handles are `STALE` from now on. Returns the ids.
+    pub fn end(&self, path: &str) -> Vec<u64> {
+        let mut g = self.inner.lock().unwrap();
+        let below = format!("{path}/");
+        let gone: Vec<u64> = g.by_id.iter().filter(|(id, p)| **id != ROOT && (p.as_str() == path || p.starts_with(&below))).map(|(id, _)| *id).collect();
+        for id in &gone {
+            if let Some(old) = g.by_id.remove(id) {
+                g.by_path.remove(&old);
+            }
+            g.dead.insert(*id);
+            if let Some(file) = &mut g.file
+                && let Err(e) = writeln!(file, "{id:016x}\t")
+            {
+                tracing::warn!("remote files: cannot save file ids: {e}");
+            }
+        }
+        gone
     }
 
     fn record(g: &mut Inner, id: u64, path: &str) {
@@ -242,6 +281,47 @@ mod tests {
         let again = Inodes::open("m", Some(file.clone()), "/", secret(1)).unwrap();
         assert_eq!(again.path_of(child).as_deref(), Some("/z/b.txt"));
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_replaced_file_has_a_dead_id_and_the_moved_file_keeps_its_own() {
+        let file = scratch("replace");
+        let t = Inodes::open("m", Some(file.clone()), "/", secret(1)).unwrap();
+        let moved = t.id_for("/tmp.new");
+        let replaced = t.id_for("/doc.txt");
+        let below = t.id_for("/doc.txt.d/x");
+        assert_eq!(t.end("/doc.txt"), vec![replaced]);
+        t.renamed("/tmp.new", "/doc.txt");
+        // The replaced id is dead, the moved one now names the target.
+        assert_eq!(t.path_of(replaced), None);
+        assert_eq!(t.path_of(moved).as_deref(), Some("/doc.txt"));
+        assert_eq!(t.id_for("/doc.txt"), moved);
+        assert_eq!(t.path_of(below).as_deref(), Some("/doc.txt.d/x"));
+        // The moved file goes away and a new file takes the name: the dead id does not come back.
+        t.renamed("/doc.txt", "/other");
+        let fresh = t.id_for("/doc.txt");
+        assert_ne!(fresh, replaced);
+        assert_eq!(t.path_of(replaced), None);
+        drop(t);
+        let again = Inodes::open("m", Some(file.clone()), "/", secret(1)).unwrap();
+        assert_eq!(again.path_of(replaced), None);
+        assert_eq!(again.path_of(moved).as_deref(), Some("/other"));
+        assert_ne!(again.id_for("/never-seen-before"), replaced);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn ending_a_directory_ends_what_is_below_it() {
+        let t = Inodes::open("m", None, "/", secret(1)).unwrap();
+        let dir = t.id_for("/d");
+        let child = t.id_for("/d/f");
+        let sibling = t.id_for("/dd");
+        let mut ended = t.end("/d");
+        ended.sort();
+        let mut want = vec![dir, child];
+        want.sort();
+        assert_eq!(ended, want);
+        assert_eq!(t.path_of(sibling).as_deref(), Some("/dd"));
     }
 
     #[test]
