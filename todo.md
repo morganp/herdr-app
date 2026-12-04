@@ -1,0 +1,51 @@
+# Todo: WebKit browser panes (branch `feature/webkit-pane`)
+
+Goal: a pane can be a real web browser (macOS WKWebView), beside terminals.
+Behind the Cargo feature `browser` (off by default). macOS first.
+
+Design: GPUI's `NativeView` (vendor/gpui-pre/src/window/native_view.rs) hosts a
+WKWebView built with `objc2-web-kit` (not wry). GPUI cuts a hole for it, so
+overlays paint on top, and it hides itself when not painted.
+
+## Phase 0: proof of concept
+- [x] Optional macOS dependency `objc2-web-kit` under feature `browser`
+- [x] `src/browser.rs`: `BrowserView` entity, WKWebView in a `NativeView`, hard-coded URL
+- [x] `src/window.rs`: `browsers` map keyed by pane id; draw it for `Content::Mod { name: "browser" }`
+- [x] Default build and `--features browser` build both pass; tests pass (herdr-shell `a_readonly_script_editor_remains_selectable` already fails on upstream master)
+- [ ] Manual check with a scratch `HERDR_APP_HOME`: typing, IME, scroll, copy/paste, overlay on top, tab switch, split resize
+
+## Phase 1: commands and mod API
+- [ ] `Browser` component from the `herdr` host module (src/mods.rs), props `{ url, pane }`
+- [ ] `defaults/mods/browser/` (mod.json, main.js)
+- [ ] `browser.open { url, place: tab | right | down }` in src/commands.rs
+- [ ] Without the feature: "browser not available in this build"
+
+## Phase 2: navigation
+- [ ] Host functions: go, back, forward, reload, stop
+- [ ] Live `browsers()` snapshot: url, title, loading, can go back/forward
+- [ ] Address bar header; `browser.back|forward|reload|navigate` commands
+
+## Phase 3: persistence
+- [ ] Remember each pane's URL; restore on start; drop views when panes close
+
+## Phase 4: input, focus, overlays
+- [ ] Click into page focuses the pane; `pane.go` / restore focus reach the web view
+- [ ] Modal overlays take mouse input; corner covers paint over the page
+- [ ] Snapshot image for pane drag and float animations
+- [ ] Decide which Herdr keys fire before the page (`reserve_action` is all or nothing)
+
+## Phase 5: docs and release
+- [ ] defaults/AGENTS.md, src/SKILL.md, defaults/herdr.d.ts, `just api-update`, CHANGELOG
+
+## Later: remote spaces
+- [ ] Page traffic through the space's machine: tunnel in herdr-core (fork
+      herdrdev/herdr-core) + WebKit proxy config (macOS 14+). Check WebKit proxy support first.
+- [ ] Until then: `ssh -L` for remote dev servers.
+
+## Notes
+- Never run a bare `target/*/herdr-app` without a scratch `HERDR_APP_HOME`.
+- `herdr-app shot` cannot capture the web view (shows a hole).
+- Upstreaming needs the maintainer's OK (AGENTS.md "ask Can").
+- Build needs Zig 0.16.0: `ZIG=$PWD/target/zig-dl/zig-aarch64-macos-0.16.0/zig` (Homebrew has 0.17.1).
+- New dependencies: `cargo-about` 0.9.3 (`cargo install --locked cargo-about --version 0.9.3 --features cli`), then `just notices`.
+- Upstream is not rustfmt-formatted; don't run `cargo fmt` on whole files.

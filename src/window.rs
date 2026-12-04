@@ -459,6 +459,10 @@ pub struct AppWindow {
     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
+    /// Web views of `browser` mod panes (pane id). `None` marks a pane whose
+    /// view could not be made, so it is not retried every frame.
+    #[cfg(all(feature = "browser", target_os = "macos"))]
+    browsers: HashMap<String, Option<Entity<crate::browser::BrowserView>>>,
     float_drag: Option<floats::FloatDrag>,
     pane_drag: Option<pane_drag::PaneDrag>,
     pane_grip_hover: Option<String>,
@@ -601,6 +605,8 @@ impl AppWindow {
             agent: None,
             agent_focused: None,
             swapped: HashMap::new(),
+            #[cfg(all(feature = "browser", target_os = "macos"))]
+            browsers: HashMap::new(),
             float_drag: None,
             pane_drag: None,
             pane_grip_hover: None,
@@ -5096,6 +5102,15 @@ impl AppWindow {
                 }
                 None => div().into_any_element(),
             },
+            #[cfg(all(feature = "browser", target_os = "macos"))]
+            Content::Mod { name, .. }
+                if name == "browser" && matches!(self.browsers.get(&n.id), Some(Some(_))) =>
+            {
+                match self.browsers.get(&n.id) {
+                    Some(Some(view)) => div().size_full().child(view.clone()).into_any_element(),
+                    _ => div().into_any_element(),
+                }
+            }
             Content::Mod { .. } => self.render_slot(&n.id, cx),
             Content::Agent { .. } => match self.shown_agent() {
                 Some(addr) => match self.agent_view(&n.id, &addr) {
@@ -6133,6 +6148,33 @@ fn shadow(el: Div, s: Option<&str>) -> Div {
     }
 }
 
+#[cfg(all(feature = "browser", target_os = "macos"))]
+impl AppWindow {
+    /// Makes a web view for each `browser` mod pane that has none, and drops the
+    /// views of panes that are gone.
+    fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        for space in &self.model.spaces {
+            for tab in &space.tabs {
+                for p in tab.root.panes() {
+                    if let Some(Content::Mod { name, props }) = p.content()
+                        && name == "browser"
+                    {
+                        wanted.push((p.id.clone(), crate::browser::url_from_props(props).to_owned()));
+                    }
+                }
+            }
+        }
+        self.browsers.retain(|id, _| wanted.iter().any(|(w, _)| w == id));
+        for (id, url) in wanted {
+            if !self.browsers.contains_key(&id) {
+                let view = crate::browser::BrowserView::new(&url, window, cx);
+                self.browsers.insert(id, view);
+            }
+        }
+    }
+}
+
 impl Render for AppWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::bench::count(&crate::bench::WINDOW);
@@ -6164,6 +6206,8 @@ impl Render for AppWindow {
             self.synced_model_pane = self.model.focused_pane();
             self.publish(cx);
         }
+        #[cfg(all(feature = "browser", target_os = "macos"))]
+        self.sync_browsers(window, cx);
         self.publish_focused_selection(window, cx);
         self.tick_floats(window);
         self.apply_titlebar(window);

@@ -2,6 +2,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod badge;
+#[cfg(all(feature = "browser", target_os = "macos"))]
+mod browser;
 mod bench;
 mod commands;
 mod control;
