@@ -26,7 +26,7 @@ overlays paint on top, and it hides itself when not painted.
       (no separate host functions: commands are the API; mods call `run("browser.back", {pane})`)
 - [x] Live state in the pane snapshot: `panes()[i].browser = {url, title, loading, can_go_back, can_go_forward, progress}` (250 ms poll, publishes only on change); pane props `url` follows the page
 - [x] Address bar in the `pane` header mod for browser panes (back/forward/reload|stop, title + address; click address opens the prompt dialog, then `browser.navigate`)
-- [ ] Manual window check of Phase 2 (build + tests pass; not run in a window)
+- [x] Manual window check of Phase 2 (user confirmed 2026-12-04: buttons, address dialog, title/url updates, rename dialog)
 
 ## Phase 3: persistence
 - [ ] Remember each pane's URL; restore on start; drop views when panes close
