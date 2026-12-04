@@ -841,8 +841,16 @@ The main ones:
   adds https:// to a bare address; a person's click or key without `url` is asked
   for one, starting at the current address. The pane's live page state is
   `panes()[i].browser`: `{url, title, loading, can_go_back, can_go_forward, progress}`
-  (null for other panes), and the pane's `props.url` follows the page. The `pane`
-  header mod shows back/forward/reload and the address for browser panes.
+  (null for other panes), and the pane's `props.url` follows the page. The pane
+  headers of the Herdr and Terminals layouts (`sheet-pane`, `terminals-pane`) and
+  the `pane` mod show back/forward/reload (stop while loading) and the address for
+  browser panes; clicking the address asks for a new one (Herdr 98 shows only
+  the title bar). A browser pane is a
+  mod pane, `{mod: "browser", props: {url}}` (`pane.split {direction, mod: "browser",
+  props: {url}}` works too); builds without the feature show a notice in its place.
+  Browser panes need a build with the `browser` Cargo feature on macOS
+  (`cargo build --release --features browser`; see the README); release builds
+  do not have it.
   The saved `props.url` brings the page back after a restart. An unnamed tab
   whose focused pane is a browser is called after the page title (else the
   address' host, else "Browser"): `tabs()[i].page` is true then, `name` holds

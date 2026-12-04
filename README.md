@@ -136,6 +136,20 @@ The platform installer builds a release and adds the app to your desktop.
 On Linux it links to this checkout, so keep the checkout in place.
 Quit and reopen Herdr to use the new build.
 
+### Browser panes (macOS)
+
+A pane can show a web page, beside your terminals, in builds with the `browser` Cargo feature. It is off by default and only works on macOS (it uses WebKit), so releases do not include it.
+The build needs Zig 0.16.0 as for any build from source. Download it from [ziglang.org/download](https://ziglang.org/download/); the build uses `zig` from your PATH, or the program named by the `ZIG` variable (a newer Zig, such as Homebrew's, does not work). Then:
+
+```sh
+export ZIG=/path/to/zig-0.16.0/zig      # skip if `zig version` already prints 0.16.0
+cargo build --release --features browser
+HERDR_FEATURES=browser just install     # the same build, installed as Herdr.app
+```
+
+`HERDR_FEATURES` is passed to `cargo build --features` by the macOS installer and `scripts/package`; leave it unset for the usual build.
+Open a page with `herdr-app do browser.open --url example.com`, or see the browser commands in the [command reference](docs/commands.md) and the mod guide.
+
 Documentation checks also need [Bun](https://bun.sh): `just docs-check` checks generated pages and CLI examples; `just docs-generate` refreshes the reference pages.
 
 To compare drawing changes on Windows, Linux or macOS, run the same fixed workloads against each build:

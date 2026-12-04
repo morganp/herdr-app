@@ -55,7 +55,11 @@ Key policy (macOS defaults):
 | Any key a user binds in `global`, `layout:*` or `mod:browser` | Herdr, before the page |
 
 ## Phase 5: docs and release
-- [ ] defaults/AGENTS.md, src/SKILL.md, defaults/herdr.d.ts, `just api-update`, CHANGELOG
+- [x] defaults/AGENTS.md, src/SKILL.md, defaults/herdr.d.ts, `just api-update`
+- [x] `terminals-pane` address bar (same layout as `sheet-pane`); `terminals-bar` already shows the page title (it prints `tab.name`, which holds it)
+- [x] README "Browser panes (macOS)": Zig 0.16.0, `cargo build --release --features browser`, `HERDR_FEATURES=browser just install` (also read by `scripts/package`; default unchanged)
+- [ ] Gap: `win98` pane title bar (`defaults/mods/win98/window.js`) shows only "Browser" for a browser pane (no address, back/forward or page title); its taskbar uses `tab.name`, so tab titles are fine
+- [ ] CHANGELOG: not edited (written at release time and uploaded unchanged); draft below
 
 ## Later: remote spaces
 - [ ] Page traffic through the space's machine: tunnel in herdr-core (fork
@@ -70,4 +74,14 @@ Key policy (macOS defaults):
 - New dependencies: `cargo-about` 0.9.3 (`cargo install --locked cargo-about --version 0.9.3 --features cli`), then `just notices`.
 - Upstream is not rustfmt-formatted; don't run `cargo fmt` on whole files.
 - Test window: `HERDR_APP_HOME=<scratch>/home HC_SESSION=test-wk XDG_STATE_HOME=/tmp/hwk target/debug/herdr-app`. Keep XDG_STATE_HOME short: the core socket path must be under 104 bytes.
-- Pane headers differ per layout: `main` uses `sheet-pane`, `terminals` uses `terminals-pane`, the `pane` mod is for custom layouts. The address bar is in `sheet-pane` and `pane`; `terminals-pane` still shows a plain header for browser panes.
+- Pane headers differ per layout: `main` uses `sheet-pane`, `terminals` uses `terminals-pane`, the `pane` mod is for custom layouts. The address bar is in `sheet-pane`, `terminals-pane` and `pane`; `win98` has none.
+
+## Changelog draft (for the maintainer's release notes, `### New`)
+- **Web pages as panes (macOS, builds with the browser feature).** Open a page beside your terminals with the `browser.open` command; back, forward, reload and the address sit in the pane header. Cmd+L asks for an address, the page is restored after a restart, and a tab with no name takes the page's title.
+
+## Upstreaming (not started; needs the maintainer's OK first, see AGENTS.md "ask Can")
+- [ ] Squash the branch to lowercase, single-line conventional commits (e.g. `feat(browser): ...`)
+- [ ] Remove the AI co-author and session trailer lines from every commit
+- [ ] Drop `todo.md` from the commits
+- [ ] Open a pull request to herdrdev/herdr-app `master`; CI must pass
+- [ ] Wait for maintainer approval (squash merge; only the maintainer releases and writes the changelog)

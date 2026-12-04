@@ -86,6 +86,11 @@ export function playSound(sound: string): null;
  *   terminal.select_all {terminal?} (whole screen and scrollback, or only the alternate screen; Cmd+A on macOS).
  *   terminal.right_click {to: "program" | "menu", terminal?} (right-clicks to a program that takes the mouse; Shift: the menu).
  *   terminal.scroll {lines | pages | to: "top" | "bottom", terminal?} (Herdr's view of the history: negative goes up; pages may be fractional).
+ * Browser (needs a build with the `browser` feature, macOS; else "browser not available in this build"; a browser pane is the mod pane { mod: "browser", props: { url } }):
+ *   browser.open {url, place?: "tab" | "right" | "down"} (default right; a bare address gets https://),
+ *   browser.back|forward|reload|stop {pane?}, browser.navigate {url?, pane?} (no url from a click or key asks the person).
+ *   Default pane: the focused one, which must be a browser pane. Live state: panes()[i].browser; tabs()[i].page.
+ *   Herdr's key bindings fire before the page; the `mod:browser` keys.json section applies while a page has the keyboard (macOS: cmd-l -> browser.navigate).
  * Agents: agent.next, agent.prev, agent.select {index} (1 = first), agent.focus {terminal} (sub-agents too).
  * Layout (the shown layout's nodes by id): layout.toggle|show|hide {id}, layout.resize {id, px | weight},
  *   layout.select {stack, child}, layout.set {layout} (personal trees; shipped layouts: click/look fields only), layout.switch {name?} (no name: the next one).

@@ -152,6 +152,27 @@ older than 0.1.13, Herdr also ends hidden children when closing. `terminal.kill`
 always follows the sub-agent tree. Both walks stop at children with a pane or a
 `herdr.space` label. Core still applies parent-lifetime rules to every exit.
 
+## Web pages in panes
+
+A web page can be a pane (macOS builds with the `browser` Cargo feature only;
+otherwise commands fail with "browser not available in this build"). It is the
+mod pane `{ "mod": "browser", "props": { "url": "https://..." } }`.
+
+```sh
+herdr-app do browser.open --url localhost:3000 --place right   # tab | right | down
+herdr-app do browser.navigate --url example.com --pane p12
+herdr-app do browser.back --pane p12   # also forward, reload, stop
+```
+
+Without `--pane` they act on the focused pane, which must be a browser pane.
+`browser.navigate` without a url asks the person. Mods see each page live in
+`panes()[i].browser` (`url`, `title`, `loading`, `can_go_back`, `can_go_forward`,
+`progress`), and a tab without a name takes its page's title (`tabs()[i].page`).
+The page keeps its address across restarts, not its history. `herdr-app shot`
+shows a hole where the page is. Herdr's key bindings fire before the page;
+typing and editing keys go to the page. Cmd+L asks for an address (`mod:browser`
+in `keys.json`).
+
 ## Customize layouts, keys, or mods
 
 First read `~/.config/herdr-app/AGENTS.md` (or `$HERDR_APP_HOME/AGENTS.md` if
