@@ -9,6 +9,8 @@ use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+use crate::browser_state::BrowserState;
+use crate::commands::BrowserAction;
 use serde_json::Value;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -47,6 +49,36 @@ impl BrowserView {
         let browser = Self { native, web };
         browser.navigate(url);
         Some(cx.new(|_| browser))
+    }
+
+    /// What the page shows now: read from the web view on the main thread.
+    pub fn state(&self) -> BrowserState {
+        // SAFETY: plain property reads on a live web view, on the main thread.
+        unsafe {
+            let loading = self.web.isLoading();
+            BrowserState {
+                url: self.web.URL().and_then(|u| u.absoluteString()).map(|s| s.to_string()).unwrap_or_default(),
+                title: self.web.title().map(|s| s.to_string()).unwrap_or_default(),
+                loading,
+                can_go_back: self.web.canGoBack(),
+                can_go_forward: self.web.canGoForward(),
+                progress: BrowserState::step_progress(self.web.estimatedProgress(), loading),
+            }
+        }
+    }
+
+    /// Back, forward, reload, stop or load an address.
+    pub fn apply(&self, action: &BrowserAction) {
+        // SAFETY: the web view is live; the returned navigations are not needed.
+        unsafe {
+            match action {
+                BrowserAction::Back => drop(self.web.goBack()),
+                BrowserAction::Forward => drop(self.web.goForward()),
+                BrowserAction::Reload => drop(self.web.reload()),
+                BrowserAction::Stop => self.web.stopLoading(),
+                BrowserAction::Navigate(url) => self.navigate(url),
+            }
+        }
     }
 
     /// Loads `url`. Unparsable URLs are ignored.

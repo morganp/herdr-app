@@ -221,12 +221,27 @@ export interface PaneScroll {
   from_bottom: number;
 }
 
+/** A browser pane's page, as its web view reports it (browser builds, macOS). */
+export interface BrowserPaneState {
+  /** The page's current address; empty before the first page commits. */
+  url: string;
+  /** The page's title; empty when it has none. */
+  title: string;
+  loading: boolean;
+  can_go_back: boolean;
+  can_go_forward: boolean;
+  /** Estimated load progress, 0 to 1 in steps of 0.05; 0 when not loading. */
+  progress: number;
+}
+
 export interface PaneInfo {
   pane: string;
   /** null for a mod pane (`pane.split {mod}`): then `mod` names it, and only
    *  pane, mod, tab, title, name, focused and zoomed are set. */
   terminal: string | null;
   mod?: string;
+  /** For a `browser` mod pane with a web view: its live page state. Otherwise absent or null. */
+  browser?: BrowserPaneState | null;
   tab: string;
   /** The terminal's title (what the program set), or the mod's name. */
   title: string;

@@ -5,6 +5,7 @@ mod badge;
 #[cfg(all(feature = "browser", target_os = "macos"))]
 mod browser;
 mod bench;
+mod browser_state;
 mod commands;
 mod control;
 mod core_bin;

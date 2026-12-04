@@ -43,6 +43,11 @@ pub const COMMANDS: &[Command] = &[
     cmd("pane.close", &[opt("pane")], "Close a pane and end its terminal."),
     cmd("terminal.open", &[opt("argv"), opt("folder"), opt("place"), opt("name")], "Start a terminal: as a new tab (place \"tab\", default), or \"right\"/\"down\" of the focused pane."),
     cmd("browser.open", &[req("url"), opt("place")], "Open a web page in a browser pane: as a new tab (place \"tab\"), or \"right\"/\"down\" of the focused pane (default \"right\"). A url without a scheme gets https://. Needs a build with the browser feature (macOS)."),
+    cmd("browser.back", &[opt("pane")], "Go back in a browser pane's history (default: the focused pane, which must be a browser pane). Needs a build with the browser feature (macOS)."),
+    cmd("browser.forward", &[opt("pane")], "Go forward in a browser pane's history (default: the focused pane). Needs a build with the browser feature (macOS)."),
+    cmd("browser.reload", &[opt("pane")], "Reload a browser pane's page (default: the focused pane). Needs a build with the browser feature (macOS)."),
+    cmd("browser.stop", &[opt("pane")], "Stop a browser pane's page from loading (default: the focused pane). Needs a build with the browser feature (macOS)."),
+    cmd("browser.navigate", &[opt("url"), opt("pane")], "Load a web address in a browser pane (default: the focused pane). A url without a scheme gets https://. Without a url, a person is asked for one, starting from the current address. Needs a build with the browser feature (macOS)."),
     cmd("terminal.keep", &[req("terminal"), opt("place")], "Give a running terminal without a pane (a sub-agent) a pane: a new tab, or \"right\"/\"down\"."),
     cmd("terminal.park", &[req("terminal")], "Take a terminal's pane away and disable core keep; it keeps running (a sub-agent shows under its parent again)."),
     cmd("terminal.right_click", &[req("to"), opt("terminal")], "Where right-clicks in a terminal (default: the focused one) go when its program takes the mouse: \"program\" or \"menu\" (Herdr's, the default). Shift+right-click is always the menu."),
@@ -166,14 +171,39 @@ pub fn missing(c: &Command, args: &Value) -> Option<&'static str> {
 pub fn browser_url(url: &str) -> Result<String, String> {
     let url = url.trim();
     if url.is_empty() {
-        return Err("browser.open needs a url".into());
+        return Err("a browser address needs a url".into());
     }
     if url.chars().any(char::is_whitespace) {
-        return Err(format!("browser.open url {url:?} has spaces"));
+        return Err(format!("browser url {url:?} has spaces"));
     }
     let lower = url.to_ascii_lowercase();
     let has_scheme = lower.contains("://") || ["about:", "data:", "file:", "mailto:"].iter().any(|s| lower.starts_with(s));
     Ok(if has_scheme { url.to_owned() } else { format!("https://{url}") })
+}
+
+/// What a `browser.*` navigation command asks of a pane's web view.
+#[derive(Debug, PartialEq)]
+pub enum BrowserAction {
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    Navigate(String),
+}
+
+/// Reads a `browser.back|forward|reload|stop|navigate` command's arguments.
+pub fn browser_action(name: &str, args: &Value) -> Result<BrowserAction, String> {
+    match name {
+        "browser.back" => Ok(BrowserAction::Back),
+        "browser.forward" => Ok(BrowserAction::Forward),
+        "browser.reload" => Ok(BrowserAction::Reload),
+        "browser.stop" => Ok(BrowserAction::Stop),
+        "browser.navigate" => match args.get("url").and_then(Value::as_str) {
+            Some(url) if !url.trim().is_empty() => browser_url(url).map(BrowserAction::Navigate),
+            _ => Err("browser.navigate needs a url".into()),
+        },
+        other => Err(format!("{other} is not a browser navigation command")),
+    }
 }
 
 /// Where `browser.open` puts the page: a new tab, or a split of the focused pane (default right).
@@ -277,5 +307,25 @@ mod tests {
         assert_eq!(missing(open, &json!({})), Some("url"));
         assert_eq!(missing(open, &json!({ "url": "example.com" })), None);
         assert_eq!(shorthand(open, "example.com"), json!({ "url": "example.com" }));
+    }
+
+    #[test]
+    fn browser_navigation_commands_parse_their_arguments() {
+        for name in ["browser.back", "browser.forward", "browser.reload", "browser.stop", "browser.navigate"] {
+            let c = find(name).unwrap();
+            assert_eq!(validate_args(c, &json!({ "pane": "p1" })), Ok(()));
+            assert!(validate_args(c, &json!({ "pane": 3 })).is_err());
+            assert!(validate_args(c, &json!({ "tab": "t1" })).is_err());
+            assert_eq!(missing(c, &json!({})), None);
+        }
+        assert_eq!(browser_action("browser.back", &json!({})), Ok(BrowserAction::Back));
+        assert_eq!(browser_action("browser.forward", &Value::Null), Ok(BrowserAction::Forward));
+        assert_eq!(browser_action("browser.reload", &json!({})), Ok(BrowserAction::Reload));
+        assert_eq!(browser_action("browser.stop", &json!({})), Ok(BrowserAction::Stop));
+        assert_eq!(browser_action("browser.navigate", &json!({ "url": " example.com/x " })), Ok(BrowserAction::Navigate("https://example.com/x".into())));
+        assert!(browser_action("browser.navigate", &json!({})).is_err());
+        assert!(browser_action("browser.navigate", &json!({ "url": "  " })).is_err());
+        assert!(browser_action("browser.navigate", &json!({ "url": "a b" })).is_err());
+        assert!(browser_action("browser.open", &json!({})).is_err());
     }
 }

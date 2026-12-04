@@ -141,6 +141,47 @@ Open a web page in a browser pane: as a new tab (place "tab"), or "right"/"down"
 | `url` | yes |
 | `place` | no |
 
+## `browser.back`
+
+Go back in a browser pane's history (default: the focused pane, which must be a browser pane). Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `browser.forward`
+
+Go forward in a browser pane's history (default: the focused pane). Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `browser.reload`
+
+Reload a browser pane's page (default: the focused pane). Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `browser.stop`
+
+Stop a browser pane's page from loading (default: the focused pane). Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `browser.navigate`
+
+Load a web address in a browser pane (default: the focused pane). A url without a scheme gets https://. Without a url, a person is asked for one, starting from the current address. Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `url` | no |
+| `pane` | no |
+
 ## `terminal.keep`
 
 Give a running terminal without a pane (a sub-agent) a pane: a new tab, or "right"/"down".

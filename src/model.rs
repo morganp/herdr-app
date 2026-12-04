@@ -3,7 +3,7 @@
 //! how they're split. Plus which pane has focus and agent attention (done vs
 //! seen) with Herdr's rollup. Pure data; the window drives it.
 
-use crate::layout::{Axis, Content, Node};
+use crate::layout::{Axis, Content, Kind, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -259,6 +259,17 @@ impl Model {
     /// The tab holding a node (pane, container).
     pub fn tab_of(&self, node: &str) -> Option<&Tab> {
         self.tabs().find(|c| c.root.find(node).is_some())
+    }
+
+    /// Sets one key of a mod pane's props (the browser's current url). False when no mod pane has the id.
+    pub fn set_mod_prop(&mut self, pane: &str, key: &str, value: Value) -> bool {
+        let Some(node) = self.tab_of_mut(pane).and_then(|t| t.root.find_mut(pane)) else { return false };
+        let Kind::Block { content: Content::Mod { props, .. } } = &mut node.kind else { return false };
+        if !props.is_object() {
+            *props = json!({});
+        }
+        props[key] = value;
+        true
     }
 
     fn tab_of_mut(&mut self, node: &str) -> Option<&mut Tab> {

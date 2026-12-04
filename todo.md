@@ -22,9 +22,11 @@ overlays paint on top, and it hides itself when not painted.
 - [x] Without the feature: "browser not available in this build"
 
 ## Phase 2: navigation
-- [ ] Host functions: go, back, forward, reload, stop
-- [ ] Live `browsers()` snapshot: url, title, loading, can go back/forward
-- [ ] Address bar header; `browser.back|forward|reload|navigate` commands
+- [x] Commands `browser.back|forward|reload|stop|navigate` (pane? default focused; navigate without url asks the person)
+      (no separate host functions: commands are the API; mods call `run("browser.back", {pane})`)
+- [x] Live state in the pane snapshot: `panes()[i].browser = {url, title, loading, can_go_back, can_go_forward, progress}` (250 ms poll, publishes only on change); pane props `url` follows the page
+- [x] Address bar in the `pane` header mod for browser panes (back/forward/reload|stop, title + address; click address opens the prompt dialog, then `browser.navigate`)
+- [ ] Manual window check of Phase 2 (build + tests pass; not run in a window)
 
 ## Phase 3: persistence
 - [ ] Remember each pane's URL; restore on start; drop views when panes close

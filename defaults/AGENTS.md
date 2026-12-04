@@ -835,6 +835,14 @@ The main ones:
   (default) / "down" of the focused pane; a url without a scheme gets https://;
   needs a build with the browser feature, else it fails with "browser not
   available in this build"),
+  `browser.back {pane?}`, `browser.forward`, `browser.reload`, `browser.stop`
+  and `browser.navigate {url?, pane?}` (all take `pane?`) drive a browser pane (default: the focused pane; an error when that is not a
+  browser pane; same "not available" error without the feature). `browser.navigate`
+  adds https:// to a bare address; a person's click or key without `url` is asked
+  for one, starting at the current address. The pane's live page state is
+  `panes()[i].browser`: `{url, title, loading, can_go_back, can_go_forward, progress}`
+  (null for other panes), and the pane's `props.url` follows the page. The `pane`
+  header mod shows back/forward/reload and the address for browser panes.
   `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
   `terminal.peek {terminal}` (peek over the tab, with keep-as-tab and close),
   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;

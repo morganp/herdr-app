@@ -463,6 +463,8 @@ pub struct AppWindow {
     /// view could not be made, so it is not retried every frame.
     #[cfg(all(feature = "browser", target_os = "macos"))]
     browsers: HashMap<String, Option<Entity<crate::browser::BrowserView>>>,
+    /// What each browser pane's page reports (pane id), for the pane snapshot mods read.
+    browser_states: HashMap<String, crate::browser_state::BrowserState>,
     float_drag: Option<floats::FloatDrag>,
     pane_drag: Option<pane_drag::PaneDrag>,
     pane_grip_hover: Option<String>,
@@ -607,6 +609,7 @@ impl AppWindow {
             swapped: HashMap::new(),
             #[cfg(all(feature = "browser", target_os = "macos"))]
             browsers: HashMap::new(),
+            browser_states: HashMap::new(),
             float_drag: None,
             pane_drag: None,
             pane_grip_hover: None,
@@ -741,6 +744,17 @@ impl AppWindow {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_millis(400)).await;
+            }
+        }));
+        #[cfg(all(feature = "browser", target_os = "macos"))]
+        w._tasks.push(cx.spawn_in(window, async move |this, cx| {
+            // Page state (title, loading, url) changes inside WebKit with no
+            // callback here; a cheap read every 250 ms, notifying only on change.
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                if this.update(cx, |this, cx| this.poll_browsers(cx)).is_err() {
+                    break;
+                }
             }
         }));
         if let Some(events) = w.file_events.clone() {
@@ -2165,7 +2179,8 @@ impl AppWindow {
                     let zoomed = ctx.zoomed.as_deref() == Some(p.id.as_str());
                     // A mod pane: what it shows, no terminal.
                     if let Some(Content::Mod { name, .. }) = p.content() {
-                        panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) }));
+                        panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id),
+                            "browser": self.browser_states.get(&p.id).map(crate::browser_state::BrowserState::json) }));
                         continue;
                     }
                     let Some(addr) = p.terminal() else { continue };
@@ -3013,6 +3028,28 @@ impl AppWindow {
         }
     }
 
+    /// `browser.back|forward|reload|stop|navigate` on a browser pane (default: the focused one).
+    fn browser_command(&mut self, name: &str, a: &Value, cx: &mut Context<Self>) -> Result<Value, String> {
+        if !cfg!(all(feature = "browser", target_os = "macos")) {
+            return Err("browser not available in this build".into());
+        }
+        let action = crate::commands::browser_action(name, a)?;
+        let pane = Self::owned(a, "pane").or_else(|| self.model.focused_pane()).ok_or("no pane")?;
+        let is_browser = self.model.tab_of(&pane).and_then(|t| t.root.find(&pane)).and_then(|n| n.content()).is_some_and(|c| matches!(c, Content::Mod { name, .. } if name == "browser"));
+        if !is_browser {
+            return Err(format!("{name}: pane {pane:?} is not a browser pane"));
+        }
+        #[cfg(all(feature = "browser", target_os = "macos"))]
+        {
+            let Some(Some(view)) = self.browsers.get(&pane) else { return Err(format!("{name}: pane {pane:?} has no web view")) };
+            view.read(cx).apply(&action);
+            self.poll_browsers(cx);
+        }
+        #[cfg(not(all(feature = "browser", target_os = "macos")))]
+        let _ = (action, cx);
+        Ok(json!({ "pane": pane }))
+    }
+
     /// A mod as a pane beside the target (a viewer next to the shell).
     fn split_mod(&mut self, pane: Option<String>, axis: Axis, name: String, props: Value) -> Result<Value, String> {
         let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to split")?;
@@ -3338,6 +3375,10 @@ impl AppWindow {
             self.ask_name(name, args, window, cx);
             return json!({ "asked": "name" });
         }
+        if person && name == "browser.navigate" && Self::arg(&args, "url").is_none_or(|u| u.trim().is_empty()) && cfg!(all(feature = "browser", target_os = "macos")) {
+            self.ask_name(name, args, window, cx);
+            return json!({ "asked": "url" });
+        }
         if let Some(arg) = crate::commands::missing(command, &args) {
             return json!({ "error": format!("{name} needs {arg}") });
         }
@@ -3386,6 +3427,12 @@ impl AppWindow {
                 args["pane"] = json!(id);
                 ("rename pane", "empty: unnamed", current)
             }
+            "browser.navigate" => {
+                let id = Self::owned(&args, "pane").or_else(|| self.model.focused_pane());
+                let current = id.as_deref().and_then(|i| self.browser_states.get(i)).map(|s| s.url.clone());
+                args["pane"] = json!(id);
+                ("open address", "a web address; https:// is added when missing", current)
+            }
             _ => {
                 let id = Self::owned(&args, "id").or_else(|| self.model.active_tab().map(|c| c.id.clone()));
                 let current = id.as_deref().and_then(|i| self.model.tab(i)).map(|c| c.name.clone());
@@ -3399,7 +3446,8 @@ impl AppWindow {
             return;
         }
         let spec = json!({ "mod": "prompt", "kind": "dialog", "width": 380,
-            "props": { "title": title, "value": current.as_deref().unwrap_or(""), "hint": hint, "command": { "name": name, "args": args } } });
+            "props": { "title": title, "value": current.as_deref().unwrap_or(""), "hint": hint, "command": { "name": name, "args": args },
+                "field": if name == "browser.navigate" { "url" } else { "name" }, "label": if name == "browser.navigate" { "Address" } else { "Name" }, "action": if name == "browser.navigate" { "Go" } else { "Save" } } });
         self.open_overlay("rename".into(), spec, window, cx);
     }
 
@@ -3642,6 +3690,10 @@ impl AppWindow {
             }
             "browser.open" => {
                 let r = self.open_browser(a);
+                self.answer(r);
+            }
+            "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.navigate" => {
+                let r = self.browser_command(name, a, cx);
                 self.answer(r);
             }
             "terminal.keep" => {
@@ -5879,6 +5931,7 @@ fn needs_model_pane(name: &str, args: &Value) -> bool {
         "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
         "browser.open" => AppWindow::arg(args, "place") != Some("tab"),
+        "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.navigate" => AppWindow::arg(args, "pane").is_none(),
         "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
     }
@@ -6170,6 +6223,46 @@ fn shadow(el: Div, s: Option<&str>) -> Div {
 
 #[cfg(all(feature = "browser", target_os = "macos"))]
 impl AppWindow {
+    /// Reads each web view's page state. Changes reach mods through the pane
+    /// snapshot, and a committed url is kept in the pane's props (so it is
+    /// saved) without touching the view, which is only made once per pane.
+    fn poll_browsers(&mut self, cx: &mut Context<Self>) {
+        if self.browsers.is_empty() && self.browser_states.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let mut urls: Vec<(String, String)> = Vec::new();
+        for (id, view) in &self.browsers {
+            let Some(view) = view else { continue };
+            let state = view.read(cx).state();
+            if self.browser_states.get(id) != Some(&state) {
+                urls.push((id.clone(), state.url.clone()));
+                self.browser_states.insert(id.clone(), state);
+                changed = true;
+            }
+        }
+        let before = self.browser_states.len();
+        let live = &self.browsers;
+        self.browser_states.retain(|id, _| matches!(live.get(id), Some(Some(_))));
+        changed |= before != self.browser_states.len();
+        let mut saved = false;
+        for (id, url) in urls {
+            let props = self.model.tab_of(&id).and_then(|t| t.root.find(&id)).and_then(|n| match n.content() {
+                Some(Content::Mod { props, .. }) => Some(props.clone()),
+                _ => None,
+            });
+            if let Some(url) = props.and_then(|p| crate::browser_state::url_to_store(&p, &url)) {
+                saved |= self.model.set_mod_prop(&id, "url", json!(url));
+            }
+        }
+        if saved {
+            self.save();
+        }
+        if changed {
+            self.publish_model(cx);
+        }
+    }
+
     /// Makes a web view for each `browser` mod pane that has none, and drops the
     /// views of panes that are gone.
     fn sync_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
