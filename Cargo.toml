@@ -41,6 +41,13 @@ sha2 = "0.10"
 [features]
 # WebKit browser panes (macOS only; a no-op elsewhere). Off by default.
 browser = ["dep:objc2-web-kit"]
+# Files on saved machines as local paths: a loopback NFS server over SFTP (macOS only; a no-op elsewhere). Off by default.
+remote-files = ["dep:nfsserve", "dep:russh-sftp", "dep:tokio", "dep:async-trait"]
+
+[[example]]
+name = "remote_fs_check"
+path = "examples/remote_fs_check.rs"
+required-features = ["remote-files"]
 
 [[test]]
 name = "shot_pixels"
@@ -71,6 +78,11 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAp
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
 # Only for the `browser` feature (WKWebView panes); see [features].
 objc2-web-kit = { version = "0.3.2", default-features = false, optional = true, features = ["objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKNavigation"] }
+# Only for the `remote-files` feature; see [features] and docs/remote-files.md.
+nfsserve = { version = "0.11", optional = true }
+russh-sftp = { version = "4", optional = true }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "time", "process", "io-util", "sync", "net"] }
+async-trait = { version = "0.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 gpui_windows = { package = "gpui-pre-windows", version = "=0.3.14", features = ["render-to-image"] }

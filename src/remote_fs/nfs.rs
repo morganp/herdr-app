@@ -1,0 +1,480 @@
+//! The NFSv3 file system served to the mount: every call becomes path based
+//! operations on the machine's `Backend`, run through the supervisor so they
+//! wait for a reconnect.
+
+use super::backend::{Attr, Errno, Kind, SetAttr};
+use super::inodes::{self, BadHandle, ROOT, join};
+use super::supervisor::{Idem, Supervisor};
+use async_trait::async_trait;
+use nfsserve::nfs::*;
+use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long attributes are served without asking the machine again.
+const ATTR_TTL: Duration = Duration::from_millis(1000);
+const ATTR_MAX: usize = 20_000;
+/// A directory listing is kept this long so pages of one listing do not each read the directory.
+const LISTING_TTL: Duration = Duration::from_millis(2000);
+
+pub fn status(e: Errno) -> nfsstat3 {
+    match e {
+        Errno::NoEnt => nfsstat3::NFS3ERR_NOENT,
+        Errno::Access => nfsstat3::NFS3ERR_ACCES,
+        Errno::Exist => nfsstat3::NFS3ERR_EXIST,
+        Errno::NotEmpty => nfsstat3::NFS3ERR_NOTEMPTY,
+        Errno::NotDir => nfsstat3::NFS3ERR_NOTDIR,
+        Errno::IsDir => nfsstat3::NFS3ERR_ISDIR,
+        Errno::Inval => nfsstat3::NFS3ERR_INVAL,
+        Errno::NoSys => nfsstat3::NFS3ERR_NOTSUPP,
+        Errno::Io => nfsstat3::NFS3ERR_IO,
+        Errno::Stale => nfsstat3::NFS3ERR_STALE,
+    }
+}
+
+type Listing = Option<(String, Instant, Arc<Vec<(String, Attr)>>)>;
+
+/// Cheap to clone: a restarted listener serves the same state.
+#[derive(Clone)]
+pub struct RemoteNfs {
+    sup: Arc<Supervisor>,
+    ids: Arc<inodes::Inodes>,
+    uid: u32,
+    gid: u32,
+    attrs: Arc<Mutex<HashMap<u64, (Instant, fattr3)>>>,
+    listing: Arc<Mutex<Listing>>,
+}
+
+fn now_secs() -> u32 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
+}
+
+fn name_of(name: &filename3) -> Result<&str, nfsstat3> {
+    let name = std::str::from_utf8(name).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+    if name.is_empty() || name.contains('/') || name.contains('\0') {
+        return Err(nfsstat3::NFS3ERR_INVAL);
+    }
+    Ok(name)
+}
+
+/// The directory above `dir`, never above the export root.
+fn parent_of(dir: &str, root: &str) -> String {
+    if dir == root {
+        return root.to_string();
+    }
+    match dir.rsplit_once('/') {
+        Some(("", _)) => "/".to_string(),
+        Some((parent, _)) if parent.len() >= root.len() => parent.to_string(),
+        _ => root.to_string(),
+    }
+}
+
+impl RemoteNfs {
+    pub fn new(sup: Arc<Supervisor>, ids: Arc<inodes::Inodes>) -> RemoteNfs {
+        // SAFETY: getuid and getgid cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        RemoteNfs { sup, ids, uid, gid, attrs: Arc::default(), listing: Arc::default() }
+    }
+
+    fn fattr(&self, id: u64, a: &Attr) -> fattr3 {
+        let ftype = match a.kind {
+            Kind::Dir => ftype3::NF3DIR,
+            Kind::Symlink => ftype3::NF3LNK,
+            Kind::File => ftype3::NF3REG,
+        };
+        let time = |s: u32| nfstime3 { seconds: s, nseconds: 0 };
+        fattr3 {
+            ftype,
+            mode: a.mode,
+            nlink: if a.kind == Kind::Dir { 2 } else { 1 },
+            uid: self.uid,
+            gid: self.gid,
+            size: a.size,
+            used: a.size,
+            rdev: specdata3::default(),
+            fsid: 0,
+            fileid: id,
+            atime: time(a.atime),
+            mtime: time(a.mtime),
+            ctime: time(a.mtime),
+        }
+    }
+
+    fn path(&self, id: u64) -> Result<String, nfsstat3> {
+        self.ids.path_of(id).ok_or(nfsstat3::NFS3ERR_STALE)
+    }
+
+    fn remember(&self, f: &fattr3) {
+        let mut g = self.attrs.lock().unwrap();
+        if g.len() >= ATTR_MAX {
+            g.clear();
+        }
+        g.insert(f.fileid, (Instant::now(), f.clone()));
+    }
+
+    fn forget(&self, id: u64) {
+        self.attrs.lock().unwrap().remove(&id);
+    }
+
+    fn drop_listing(&self) {
+        *self.listing.lock().unwrap() = None;
+    }
+
+    /// An id-addressed call on a path that is gone: the handle is stale, not "no such name".
+    fn stale(e: Errno) -> nfsstat3 {
+        if e == Errno::NoEnt { nfsstat3::NFS3ERR_STALE } else { status(e) }
+    }
+
+    async fn stat(&self, id: u64, path: &str) -> Result<fattr3, Errno> {
+        let attr = self.sup.run(Idem::Repeat, |b| async move { b.lstat(path).await }).await?;
+        let f = self.fattr(id, &attr);
+        self.remember(&f);
+        Ok(f)
+    }
+
+    async fn entries(&self, path: &str) -> Result<Arc<Vec<(String, Attr)>>, Errno> {
+        if let Some((p, at, list)) = &*self.listing.lock().unwrap()
+            && p == path
+            && at.elapsed() < LISTING_TTL
+        {
+            return Ok(list.clone());
+        }
+        let mut list = self.sup.run(Idem::Repeat, |b| async move { b.readdir(path).await }).await?;
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        let list = Arc::new(list);
+        *self.listing.lock().unwrap() = Some((path.to_string(), Instant::now(), list.clone()));
+        Ok(list)
+    }
+
+    fn after_change(&self, ids: &[u64]) {
+        for id in ids {
+            self.forget(*id);
+        }
+        self.drop_listing();
+    }
+}
+
+#[async_trait]
+impl NFSFileSystem for RemoteNfs {
+    fn capabilities(&self) -> VFSCapabilities {
+        VFSCapabilities::ReadWrite
+    }
+
+    fn root_dir(&self) -> fileid3 {
+        ROOT
+    }
+
+    fn id_to_fh(&self, id: fileid3) -> nfs_fh3 {
+        nfs_fh3 { data: self.ids.handle(id) }
+    }
+
+    fn fh_to_id(&self, fh: &nfs_fh3) -> Result<fileid3, nfsstat3> {
+        self.ids.id_of_handle(&fh.data).map_err(|BadHandle::Bad| nfsstat3::NFS3ERR_BADHANDLE)
+    }
+
+    fn serverid(&self) -> cookieverf3 {
+        // Stable: a listing started before a server restart can continue after it.
+        let h = self.ids.handle(0);
+        h[4..12].try_into().unwrap()
+    }
+
+    async fn lookup(&self, dirid: fileid3, name: &filename3) -> Result<fileid3, nfsstat3> {
+        let dir = self.path(dirid)?;
+        let raw: &[u8] = name;
+        let path = if raw == b"." {
+            dir
+        } else if raw == b".." {
+            parent_of(&dir, self.ids.root())
+        } else {
+            join(&dir, name_of(name)?)
+        };
+        let id = self.ids.id_for(&path);
+        self.stat(id, &path).await.map_err(status)?;
+        Ok(id)
+    }
+
+    async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
+        if let Some((at, f)) = self.attrs.lock().unwrap().get(&id)
+            && at.elapsed() < ATTR_TTL
+        {
+            return Ok(f.clone());
+        }
+        let path = self.path(id)?;
+        self.stat(id, &path).await.map_err(Self::stale)
+    }
+
+    async fn setattr(&self, id: fileid3, s: sattr3) -> Result<fattr3, nfsstat3> {
+        let path = self.path(id)?;
+        let now = now_secs();
+        let set = SetAttr {
+            size: if let set_size3::size(n) = s.size { Some(n) } else { None },
+            mode: if let set_mode3::mode(m) = s.mode { Some(m & 0o7777) } else { None },
+            atime: match s.atime {
+                set_atime::SET_TO_CLIENT_TIME(t) => Some(t.seconds),
+                set_atime::SET_TO_SERVER_TIME => Some(now),
+                _ => None,
+            },
+            mtime: match s.mtime {
+                set_mtime::SET_TO_CLIENT_TIME(t) => Some(t.seconds),
+                set_mtime::SET_TO_SERVER_TIME => Some(now),
+                _ => None,
+            },
+        };
+        if set != SetAttr::default() {
+            let set = &set;
+            let path = &path;
+            self.sup.run(Idem::Repeat, |b| async move { b.setattr(path, set.clone()).await }).await.map_err(Self::stale)?;
+        }
+        self.forget(id);
+        self.stat(id, &path).await.map_err(Self::stale)
+    }
+
+    async fn read(&self, id: fileid3, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
+        let path = self.path(id)?;
+        let path = &path;
+        self.sup.run(Idem::Repeat, |b| async move { b.read(path, offset, count).await }).await.map_err(Self::stale)
+    }
+
+    async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
+        let path = self.path(id)?;
+        let p = &path;
+        // At an offset, so running it again after a reconnect leaves the same file.
+        self.sup.run(Idem::Repeat, |b| async move { b.write(p, offset, data).await }).await.map_err(Self::stale)?;
+        let cached = self.attrs.lock().unwrap().get(&id).map(|(_, f)| f.clone());
+        match cached {
+            Some(mut f) => {
+                f.size = f.size.max(offset + data.len() as u64);
+                f.used = f.size;
+                f.mtime = nfstime3 { seconds: now_secs(), nseconds: 0 };
+                f.ctime = f.mtime;
+                self.remember(&f);
+                Ok(f)
+            }
+            None => self.stat(id, &path).await.map_err(Self::stale),
+        }
+    }
+
+    async fn create(&self, dirid: fileid3, name: &filename3, attr: sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
+        let path = join(&self.path(dirid)?, name_of(name)?);
+        let mode = if let set_mode3::mode(m) = attr.mode { m & 0o7777 } else { 0o644 };
+        let p = &path;
+        self.sup.run(Idem::Once, |b| async move { b.create(p, mode, false).await }).await.map_err(status)?;
+        let id = self.ids.id_for(&path);
+        self.after_change(&[id, dirid]);
+        let f = self.stat(id, &path).await.map_err(status)?;
+        Ok((id, f))
+    }
+
+    async fn create_exclusive(&self, dirid: fileid3, name: &filename3) -> Result<fileid3, nfsstat3> {
+        let path = join(&self.path(dirid)?, name_of(name)?);
+        let p = &path;
+        self.sup.run(Idem::Once, |b| async move { b.create(p, 0o644, true).await }).await.map_err(status)?;
+        let id = self.ids.id_for(&path);
+        self.after_change(&[id, dirid]);
+        Ok(id)
+    }
+
+    async fn mkdir(&self, dirid: fileid3, name: &filename3) -> Result<(fileid3, fattr3), nfsstat3> {
+        let path = join(&self.path(dirid)?, name_of(name)?);
+        let p = &path;
+        self.sup.run(Idem::Once, |b| async move { b.mkdir(p, 0o755).await }).await.map_err(status)?;
+        let id = self.ids.id_for(&path);
+        self.after_change(&[id, dirid]);
+        let f = self.stat(id, &path).await.map_err(status)?;
+        Ok((id, f))
+    }
+
+    async fn remove(&self, dirid: fileid3, name: &filename3) -> Result<(), nfsstat3> {
+        let path = join(&self.path(dirid)?, name_of(name)?);
+        let p = &path;
+        self.sup.run(Idem::Once, |b| async move { b.remove(p).await }).await.map_err(status)?;
+        let id = self.ids.id_for(&path);
+        self.after_change(&[id, dirid]);
+        Ok(())
+    }
+
+    async fn rename(&self, from_dir: fileid3, from: &filename3, to_dir: fileid3, to: &filename3) -> Result<(), nfsstat3> {
+        let from = join(&self.path(from_dir)?, name_of(from)?);
+        let to = join(&self.path(to_dir)?, name_of(to)?);
+        let (f, t) = (&from, &to);
+        self.sup.run(Idem::Once, |b| async move { b.rename(f, t).await }).await.map_err(status)?;
+        // Ids that were open under the old name follow the file.
+        let replaced = self.ids.id_for(&to);
+        self.ids.renamed(&from, &to);
+        self.attrs.lock().unwrap().clear();
+        self.after_change(&[replaced, from_dir, to_dir]);
+        Ok(())
+    }
+
+    async fn readdir(&self, dirid: fileid3, start_after: fileid3, max: usize) -> Result<ReadDirResult, nfsstat3> {
+        let dir = self.path(dirid)?;
+        let all = self.entries(&dir).await.map_err(Self::stale)?;
+        let ids: Vec<u64> = all.iter().map(|(name, _)| self.ids.id_for(&join(&dir, name))).collect();
+        let from = if start_after == 0 {
+            0
+        } else {
+            match ids.iter().position(|id| *id == start_after) {
+                Some(i) => i + 1,
+                None => return Ok(ReadDirResult { entries: vec![], end: true }),
+            }
+        };
+        let mut entries = Vec::new();
+        let mut end = true;
+        for (i, (name, attr)) in all.iter().enumerate().skip(from) {
+            if entries.len() >= max {
+                end = false;
+                break;
+            }
+            let f = self.fattr(ids[i], attr);
+            self.remember(&f);
+            entries.push(DirEntry { fileid: ids[i], name: name.as_bytes().into(), attr: f });
+        }
+        Ok(ReadDirResult { entries, end })
+    }
+
+    async fn symlink(&self, dirid: fileid3, name: &filename3, target: &nfspath3, _attr: &sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
+        let path = join(&self.path(dirid)?, name_of(name)?);
+        let target = std::str::from_utf8(target).map_err(|_| nfsstat3::NFS3ERR_INVAL)?.to_string();
+        let (p, t) = (&path, &target);
+        self.sup.run(Idem::Once, |b| async move { b.symlink(p, t).await }).await.map_err(status)?;
+        let id = self.ids.id_for(&path);
+        self.after_change(&[id, dirid]);
+        let f = self.stat(id, &path).await.map_err(status)?;
+        Ok((id, f))
+    }
+
+    async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
+        let path = self.path(id)?;
+        let p = &path;
+        let target = self.sup.run(Idem::Repeat, |b| async move { b.readlink(p).await }).await.map_err(Self::stale)?;
+        Ok(target.into_bytes().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote_fs::backoff::Backoff;
+    use crate::remote_fs::fake::{FakeConnector, FakeFs};
+    use crate::remote_fs::supervisor::Config;
+
+    fn quick() -> Config {
+        Config { wait: Duration::from_millis(1500), backoff: Backoff { base: Duration::from_millis(20), cap: Duration::from_millis(100), jitter: 0.0 }, stable_after: Duration::from_secs(60), min_gap: Duration::from_millis(10) }
+    }
+
+    async fn serve(fs: &FakeFs, state: Option<std::path::PathBuf>) -> (Arc<FakeConnector>, Arc<Supervisor>, RemoteNfs) {
+        let connector = FakeConnector::new(fs.clone());
+        let sup = Supervisor::start(connector.clone(), quick());
+        assert!(sup.wait_connected(Duration::from_secs(2)).await);
+        let ids = Arc::new(inodes::Inodes::open("m1", state, "/").unwrap());
+        let nfs = RemoteNfs::new(sup.clone(), ids);
+        (connector, sup, nfs)
+    }
+
+    fn n(s: &str) -> filename3 {
+        s.as_bytes().into()
+    }
+
+    #[tokio::test]
+    async fn files_are_looked_up_read_and_written_in_place() {
+        let fs = FakeFs::new();
+        fs.mkdirs("/data");
+        fs.put("/data/big.bin", &vec![7u8; 100_000]);
+        let (_c, sup, nfs) = serve(&fs, None).await;
+        let dir = nfs.lookup(ROOT, &n("data")).await.unwrap();
+        let file = nfs.lookup(dir, &n("big.bin")).await.unwrap();
+        assert_eq!(nfs.getattr(file).await.unwrap().size, 100_000);
+        let (bytes, eof) = nfs.read(file, 50_000, 4096).await.unwrap();
+        assert_eq!((bytes.len(), eof), (4096, false));
+        let attr = nfs.write(file, 700, b"HERDR").await.unwrap();
+        assert_eq!(attr.size, 100_000);
+        assert_eq!(&fs.contents("/data/big.bin")[698..708], &[7, 7, b'H', b'E', b'R', b'D', b'R', 7, 7, 7]);
+        let (tail, eof) = nfs.read(file, 99_000, 4096).await.unwrap();
+        assert_eq!((tail.len(), eof), (1000, true));
+        assert!(matches!(nfs.lookup(dir, &n("nope")).await, Err(nfsstat3::NFS3ERR_NOENT)));
+        sup.stop();
+    }
+
+    #[tokio::test]
+    async fn handles_stay_valid_across_a_server_restart() {
+        let fs = FakeFs::new();
+        fs.put("/f.txt", b"abc");
+        let state = std::env::temp_dir().join(format!("herdr-nfs-restart-{}", std::process::id())).join("m1.ids");
+        let (_c, sup, nfs) = serve(&fs, Some(state.clone())).await;
+        let id = nfs.lookup(ROOT, &n("f.txt")).await.unwrap();
+        let handle = nfs.id_to_fh(id);
+        sup.stop();
+        // A new server, new supervisor, same state file.
+        let (_c2, sup2, again) = serve(&fs, Some(state.clone())).await;
+        let id2 = again.fh_to_id(&handle).unwrap();
+        assert_eq!(id2, id);
+        assert_eq!(again.read(id2, 0, 10).await.unwrap().0, b"abc");
+        assert_eq!(again.serverid(), nfs.serverid());
+        sup2.stop();
+        let _ = std::fs::remove_dir_all(state.parent().unwrap());
+    }
+
+    #[test]
+    fn parents_stop_at_the_root() {
+        assert_eq!(parent_of("/a/b", "/"), "/a");
+        assert_eq!(parent_of("/a", "/"), "/");
+        assert_eq!(parent_of("/", "/"), "/");
+        assert_eq!(parent_of("/tmp/x/y", "/tmp/x"), "/tmp/x");
+        assert_eq!(parent_of("/tmp/x", "/tmp/x"), "/tmp/x");
+    }
+
+    #[tokio::test]
+    async fn an_open_file_survives_a_rename_and_a_reconnect() {
+        let fs = FakeFs::new();
+        fs.put("/doc.txt", b"0123456789");
+        let (connector, sup, nfs) = serve(&fs, None).await;
+        let id = nfs.lookup(ROOT, &n("doc.txt")).await.unwrap();
+        connector.drop_link("kill ssh");
+        nfs.write(id, 2, b"XX").await.unwrap();
+        assert_eq!(fs.contents("/doc.txt"), b"01XX456789");
+        nfs.rename(ROOT, &n("doc.txt"), ROOT, &n("doc2.txt")).await.unwrap();
+        // The old handle still reaches the file under its new name.
+        assert_eq!(nfs.read(id, 0, 4).await.unwrap().0, b"01XX");
+        assert!(matches!(nfs.lookup(ROOT, &n("doc.txt")).await, Err(nfsstat3::NFS3ERR_NOENT)));
+        sup.stop();
+    }
+
+    #[tokio::test]
+    async fn create_remove_readdir_and_symlinks() {
+        let fs = FakeFs::new();
+        let (_c, sup, nfs) = serve(&fs, None).await;
+        let (id, _) = nfs.create(ROOT, &n("a.txt"), sattr3::default()).await.unwrap();
+        nfs.write(id, 0, b"hi").await.unwrap();
+        nfs.mkdir(ROOT, &n("sub")).await.unwrap();
+        assert!(matches!(nfs.create_exclusive(ROOT, &n("a.txt")).await, Err(nfsstat3::NFS3ERR_EXIST)));
+        let list = nfs.readdir(ROOT, 0, 100).await.unwrap();
+        let names: Vec<String> = list.entries.iter().map(|e| String::from_utf8_lossy(&e.name).to_string()).collect();
+        assert_eq!(names, vec!["a.txt", "sub"]);
+        assert!(list.end);
+        let first = nfs.readdir(ROOT, 0, 1).await.unwrap();
+        assert!(!first.end);
+        let rest = nfs.readdir(ROOT, first.entries[0].fileid, 10).await.unwrap();
+        assert_eq!(rest.entries.len(), 1);
+        let (link, attr) = nfs.symlink(ROOT, &n("l"), &n("a.txt"), &sattr3::default()).await.unwrap();
+        assert_eq!(attr.ftype as u32, ftype3::NF3LNK as u32);
+        assert_eq!(nfs.readlink(link).await.unwrap().0, b"a.txt");
+        nfs.remove(ROOT, &n("a.txt")).await.unwrap();
+        assert!(!fs.exists("/a.txt"));
+        assert!(matches!(nfs.getattr(id).await, Err(nfsstat3::NFS3ERR_STALE)));
+        assert!(matches!(nfs.lookup(ROOT, &n("bad/name")).await, Err(nfsstat3::NFS3ERR_INVAL)));
+        sup.stop();
+    }
+
+    #[tokio::test]
+    async fn a_create_cut_off_by_the_link_reports_an_error_and_is_not_repeated() {
+        let fs = FakeFs::new();
+        let (_c, sup, nfs) = serve(&fs, None).await;
+        fs.fail_links(1);
+        assert!(matches!(nfs.create(ROOT, &n("x"), sattr3::default()).await.map(|_| ()), Err(nfsstat3::NFS3ERR_IO)));
+        assert!(!fs.exists("/x"));
+        // The next call waits for the reconnect and works.
+        assert!(nfs.create(ROOT, &n("x"), sattr3::default()).await.is_ok());
+        sup.stop();
+    }
+}

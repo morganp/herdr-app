@@ -1,0 +1,263 @@
+//! File ids and NFS file handles that outlive a reconnect, a server restart and an app restart.
+//!
+//! A file id is a hash of the machine's id and the remote path, so the same path
+//! always has the same id. The reverse (id to path) is a table appended to a file
+//! the first time an id is handed out. A rename re-points the old id at the new
+//! path so a file that is open keeps working. The path is the identity: SFTP v3
+//! offers no remote `dev:ino` to check against.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// The id of the export's root directory.
+pub const ROOT: u64 = 1;
+const MAGIC: &[u8; 4] = b"HRF1";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BadHandle {
+    /// Not one of ours (wrong size, magic or export).
+    Bad,
+}
+
+fn fnv(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in *part {
+            h ^= u64::from(*byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub struct Inodes {
+    machine_id: String,
+    export: u64,
+    root: String,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    by_id: HashMap<u64, String>,
+    by_path: HashMap<String, u64>,
+    file: Option<File>,
+}
+
+impl Inodes {
+    /// `state` is the table's file (created when missing); None keeps it in memory.
+    pub fn open(machine_id: &str, state: Option<PathBuf>, root: &str) -> std::io::Result<Inodes> {
+        let mut by_id = HashMap::new();
+        let mut by_path = HashMap::new();
+        let mut lines = 0usize;
+        let mut file = None;
+        if let Some(path) = &state {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            if let Ok(existing) = File::open(path) {
+                for line in BufReader::new(existing).lines().map_while(Result::ok) {
+                    lines += 1;
+                    let Some((id, p)) = line.split_once('\t') else { continue };
+                    let Ok(id) = u64::from_str_radix(id, 16) else { continue };
+                    by_id.insert(id, p.to_string());
+                }
+                for (id, p) in &by_id {
+                    by_path.entry(p.clone()).or_insert(*id);
+                }
+            }
+            if lines > by_id.len() * 2 + 100 {
+                let tmp = path.with_extension("tmp");
+                let mut out = File::create(&tmp)?;
+                for (id, p) in &by_id {
+                    writeln!(out, "{id:016x}\t{p}")?;
+                }
+                drop(out);
+                std::fs::rename(&tmp, path)?;
+            }
+            file = Some(OpenOptions::new().create(true).append(true).open(path)?);
+        }
+        by_id.insert(ROOT, root.to_string());
+        by_path.insert(root.to_string(), ROOT);
+        Ok(Inodes { machine_id: machine_id.to_string(), export: fnv(&[b"export", machine_id.as_bytes()]), root: root.to_string(), inner: Mutex::new(Inner { by_id, by_path, file }) })
+    }
+
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// The id of `path`, recorded when new.
+    pub fn id_for(&self, path: &str) -> u64 {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(id) = g.by_path.get(path) {
+            return *id;
+        }
+        let mut id = fnv(&[self.machine_id.as_bytes(), path.as_bytes()]);
+        loop {
+            if id <= ROOT {
+                id = id.wrapping_add(2);
+            }
+            match g.by_id.get(&id) {
+                None => break,
+                Some(other) if other == path => break,
+                Some(_) => id = id.wrapping_add(1),
+            }
+        }
+        Self::record(&mut g, id, path);
+        id
+    }
+
+    pub fn path_of(&self, id: u64) -> Option<String> {
+        self.inner.lock().unwrap().by_id.get(&id).cloned()
+    }
+
+    /// Re-points every id at or below `from` to the same place below `to`.
+    pub fn renamed(&self, from: &str, to: &str) {
+        let mut g = self.inner.lock().unwrap();
+        let below = format!("{from}/");
+        let moved: Vec<(u64, String)> = g
+            .by_id
+            .iter()
+            .filter(|(id, p)| **id != ROOT && (p.as_str() == from || p.starts_with(&below)))
+            .map(|(id, p)| (*id, format!("{to}{}", &p[from.len()..])))
+            .collect();
+        for (id, path) in moved {
+            if let Some(old) = g.by_id.get(&id).cloned() {
+                g.by_path.remove(&old);
+            }
+            Self::record(&mut g, id, &path);
+        }
+    }
+
+    fn record(g: &mut Inner, id: u64, path: &str) {
+        g.by_id.insert(id, path.to_string());
+        g.by_path.insert(path.to_string(), id);
+        if !path.contains('\n')
+            && let Some(file) = &mut g.file
+            && let Err(e) = writeln!(file, "{id:016x}\t{path}")
+        {
+            tracing::warn!("remote files: cannot save file ids: {e}");
+        }
+    }
+
+    /// The NFS file handle of an id. No server start time inside: a restarted server accepts it.
+    pub fn handle(&self, id: u64) -> Vec<u8> {
+        let mut h = Vec::with_capacity(20);
+        h.extend_from_slice(MAGIC);
+        h.extend_from_slice(&self.export.to_le_bytes());
+        h.extend_from_slice(&id.to_le_bytes());
+        h
+    }
+
+    pub fn id_of_handle(&self, handle: &[u8]) -> Result<u64, BadHandle> {
+        if handle.len() != 20 || &handle[..4] != MAGIC || handle[4..12] != self.export.to_le_bytes() {
+            return Err(BadHandle::Bad);
+        }
+        Ok(u64::from_le_bytes(handle[12..20].try_into().unwrap()))
+    }
+}
+
+/// Joins a remote directory and a name.
+pub fn join(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') { format!("{dir}{name}") } else { format!("{dir}/{name}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("herdr-inodes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("m.ids")
+    }
+
+    #[test]
+    fn the_same_path_has_the_same_id_in_any_instance() {
+        let a = Inodes::open("machine-a", None, "/").unwrap();
+        let b = Inodes::open("machine-a", None, "/").unwrap();
+        let other = Inodes::open("machine-b", None, "/").unwrap();
+        let id = a.id_for("/home/me/big.bin");
+        assert_eq!(id, b.id_for("/home/me/big.bin"));
+        assert_ne!(id, other.id_for("/home/me/big.bin"));
+        assert!(id > ROOT);
+        assert_ne!(id, a.id_for("/home/me/big.bin2"));
+        assert_eq!(a.id_for("/"), ROOT);
+    }
+
+    #[test]
+    fn ids_resolve_after_a_restart_through_the_saved_table() {
+        let file = scratch("restart");
+        let first = Inodes::open("m", Some(file.clone()), "/").unwrap();
+        let id = first.id_for("/srv/data/file.bin");
+        drop(first);
+        let second = Inodes::open("m", Some(file.clone()), "/").unwrap();
+        assert_eq!(second.path_of(id).as_deref(), Some("/srv/data/file.bin"));
+        assert_eq!(second.id_for("/srv/data/file.bin"), id);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_rename_keeps_old_ids_working_for_files_and_directories() {
+        let file = scratch("rename");
+        let t = Inodes::open("m", Some(file.clone()), "/").unwrap();
+        let dir = t.id_for("/a");
+        let child = t.id_for("/a/b.txt");
+        t.renamed("/a", "/z");
+        assert_eq!(t.path_of(dir).as_deref(), Some("/z"));
+        assert_eq!(t.path_of(child).as_deref(), Some("/z/b.txt"));
+        assert_eq!(t.id_for("/z/b.txt"), child);
+        drop(t);
+        let again = Inodes::open("m", Some(file.clone()), "/").unwrap();
+        assert_eq!(again.path_of(child).as_deref(), Some("/z/b.txt"));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn handles_round_trip_and_reject_strangers() {
+        let t = Inodes::open("m", None, "/").unwrap();
+        let other = Inodes::open("other", None, "/").unwrap();
+        let id = t.id_for("/x");
+        let h = t.handle(id);
+        assert_eq!(h.len(), 20);
+        assert_eq!(t.id_of_handle(&h), Ok(id));
+        assert_eq!(other.id_of_handle(&h), Err(BadHandle::Bad));
+        assert_eq!(t.id_of_handle(&h[..10]), Err(BadHandle::Bad));
+        let mut wrong = h.clone();
+        wrong[0] = b'X';
+        assert_eq!(t.id_of_handle(&wrong), Err(BadHandle::Bad));
+        assert_eq!(t.id_of_handle(&t.handle(ROOT)), Ok(ROOT));
+    }
+
+    #[test]
+    fn a_hash_collision_moves_to_the_next_free_id() {
+        let t = Inodes::open("m", None, "/").unwrap();
+        let first = t.id_for("/one");
+        t.inner.lock().unwrap().by_id.insert(first.wrapping_add(0), "/one".into());
+        // Force a collision by planting another path on the id a new path would take.
+        let target = fnv(&[b"m", b"/two"]);
+        t.inner.lock().unwrap().by_id.insert(target, "/squatter".into());
+        let id = t.id_for("/two");
+        assert_ne!(id, target);
+        assert_eq!(t.path_of(id).as_deref(), Some("/two"));
+        assert_eq!(t.id_for("/two"), id);
+    }
+
+    #[test]
+    fn a_long_table_is_compacted_when_loaded() {
+        let file = scratch("compact");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut text = String::new();
+        for n in 0..400 {
+            text.push_str(&format!("{:016x}\t/same\n", 1000 + (n % 2)));
+        }
+        std::fs::write(&file, text).unwrap();
+        let _ = Inodes::open("m", Some(file.clone()), "/").unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().lines().count() <= 3);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+}
