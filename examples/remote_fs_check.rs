@@ -219,13 +219,21 @@ fn hold() {
     println!("socket {} machine {}", files.socket(&machine().id).unwrap().display(), machine().id);
     // `remote.status` once a second into `$HRF_HOME/status.json`, for the scripts that measure from outside.
     let status_file = PathBuf::from(env("HRF_HOME", "/tmp/hrf-home")).join("status.json");
+    // `$HRF_HOME/wedge` containing `restart` or `remount` makes the server stall every call from the
+    // kernel (see `RemoteFiles::inject_wedge`); scripts/remote_fs_health.py uses it.
+    let wedge_file = PathBuf::from(env("HRF_HOME", "/tmp/hrf-home")).join("wedge");
     let stop = Arc::new(AtomicBool::new(false));
     while !stop.load(Ordering::SeqCst) {
+        if let Ok(kind) = std::fs::read_to_string(&wedge_file) {
+            let _ = std::fs::remove_file(&wedge_file);
+            println!("wedge injected: {}", kind.trim());
+            files.inject_wedge(&machine().id, kind.trim() == "remount");
+        }
         let tmp = status_file.with_extension("tmp");
         if std::fs::write(&tmp, files.status().to_string()).is_ok() {
             let _ = std::fs::rename(&tmp, &status_file);
         }
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
