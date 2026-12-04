@@ -2,6 +2,19 @@
 
 Herdr is a desktop app for terminals and coding agents. Keep work in spaces, see which agents need you, and leave terminals running when you close the window.
 
+> **This branch (`morganp/herdr-app`, `feature/webkit-pane`) is a fork with browser panes:** a pane can show a web page (macOS WebKit) beside your terminals, with an address bar, back/forward/reload, and pages that come back after a restart. See [Browser panes (macOS)](#browser-panes-macos).
+>
+> Install this variant with Homebrew (Apple silicon):
+>
+> ```sh
+> brew uninstall --cask herdr-app            # if the official app is installed; your settings stay
+> brew install --cask morganp/tools/herdr-app-browser
+> ```
+>
+> Or in a Brewfile: `tap "morganp/tools"` and `cask "herdr-app-browser"`. It installs `Herdr.app` in /Applications and the `herdr-app` command, uses the official herdr-core, and keeps your `~/.config/herdr-app`. It does not update itself (upstream's updater would replace it with the official app): `brew upgrade --cask herdr-app-browser` gets new fork builds. The app is signed ad hoc, not notarized; the cask clears the download quarantine so macOS opens it. To go back: `brew uninstall --cask herdr-app-browser && brew install --cask herdr-app`.
+>
+> Open a page: `herdr-app do browser.open '{"url":"example.com"}'`, then use the address bar (Cmd+L to type an address).
+
 ## Install
 
 ### Linux and macOS
@@ -146,6 +159,8 @@ export ZIG=/path/to/zig-0.16.0/zig      # skip if `zig version` already prints 0
 cargo build --release --features browser
 HERDR_FEATURES=browser just install     # the same build, installed as Herdr.app
 ```
+
+`scripts/package-browser-macos [version]` makes the zip the Homebrew cask installs (`dist/Herdr-browser-<version>-arm64.zip`). Unlike `scripts/package` it leaves out `HERDR_APP_RELEASE`, so the build neither self-updates to the official app nor sends telemetry upstream.
 
 `HERDR_FEATURES` is passed to `cargo build --features` by the macOS installer and `scripts/package`; leave it unset for the usual build.
 Open a page with `herdr-app do browser.open --url example.com`, or see the browser commands in the [command reference](docs/commands.md) and the mod guide.
