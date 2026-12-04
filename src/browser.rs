@@ -93,6 +93,18 @@ impl BrowserView {
     }
 }
 
+impl Drop for BrowserView {
+    /// A closed pane must go quiet at once: dropping `native` detaches the view
+    /// from the window, but the page keeps loading and playing until WebKit
+    /// lets go of it. Stop the load and replace the page with a blank one,
+    /// which ends its scripts and media.
+    fn drop(&mut self) {
+        // SAFETY: the web view is live; views are dropped on the main thread.
+        unsafe { self.web.stopLoading() };
+        self.navigate("about:blank");
+    }
+}
+
 impl Focusable for BrowserView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.native.focus_handle(cx)

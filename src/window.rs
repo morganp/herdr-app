@@ -2197,7 +2197,7 @@ impl AppWindow {
                     let Some(status) = m.status(addr) else { continue };
                     agents.push(json!({
                         "address": addr, "pane": p.id, "space": pr.id, "space_name": m.space_name(pr, &home),
-                        "tab": ctx.id, "tab_index": ci + 1, "tab_name": Model::tab_name(pr, ctx), "pane_name": p.title,
+                        "tab": ctx.id, "tab_index": ci + 1, "tab_name": m.tab_name(pr, ctx), "pane_name": p.title,
                         "status": status, "app": a.and_then(|a| a.app.clone()), "program": self.program(addr), "title": title.unwrap_or_default(),
                         "seq": a.map(|a| a.seq).unwrap_or(0),
                         "since": self.live.get(addr).and_then(crate::hc::agent_since),
@@ -2247,7 +2247,7 @@ impl AppWindow {
             let name = m.space_name(p, &home);
             for c in &p.tabs {
                 for a in model::addresses(&c.root) {
-                    want.insert(a, format!("{name} / {}", Model::tab_name(p, c)));
+                    want.insert(a, format!("{name} / {}", m.tab_name(p, c)));
                 }
             }
         }
@@ -2629,7 +2629,7 @@ impl AppWindow {
         let home = self.root_agent(addr);
         let place = self.model.pane_of(&home).and_then(|pane| {
             let (p, c) = (self.model.space_of(&pane)?, self.model.tab_of(&pane)?);
-            Some(format!("{} / {}", self.model.space_name(p, &self::home()), Model::tab_name(p, c)))
+            Some(format!("{} / {}", self.model.space_name(p, &self::home()), self.model.tab_name(p, c)))
         });
         let (title, level) = match alert {
             model::Alert::Blocked => (format!("{name} needs you"), "error"),
@@ -4597,7 +4597,7 @@ impl AppWindow {
                     .iter()
                     .map(|c| {
                         let terms: Vec<Value> = c.root.terminals().iter().filter_map(|n| Some(terminal(&n.id, n.terminal()?))).collect();
-                        json!({ "id": c.id, "name": Model::tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms })
+                        json!({ "id": c.id, "name": m.tab_name(p, c), "active": Some(&c.id) == active.as_ref(), "settled": c.settled.is_some(), "terminals": terms })
                     })
                     .collect();
                 json!({ "id": p.id, "name": m.space_name(p, &home()), "folder": p.folder, "machine": p.machine, "active": m.active.as_deref() == Some(&p.id), "tabs": tabs })
@@ -6231,12 +6231,12 @@ impl AppWindow {
             return;
         }
         let mut changed = false;
-        let mut urls: Vec<(String, String)> = Vec::new();
+        let mut urls: Vec<(String, String, bool)> = Vec::new();
         for (id, view) in &self.browsers {
             let Some(view) = view else { continue };
             let state = view.read(cx).state();
             if self.browser_states.get(id) != Some(&state) {
-                urls.push((id.clone(), state.url.clone()));
+                urls.push((id.clone(), state.url.clone(), state.loading));
                 self.browser_states.insert(id.clone(), state);
                 changed = true;
             }
@@ -6245,13 +6245,20 @@ impl AppWindow {
         let live = &self.browsers;
         self.browser_states.retain(|id, _| matches!(live.get(id), Some(Some(_))));
         changed |= before != self.browser_states.len();
+        // Titles feed the names of unnamed tabs; a pane that is gone loses its title with its state.
+        let titles: HashMap<String, String> =
+            self.browser_states.iter().filter(|(_, s)| !s.title.trim().is_empty()).map(|(id, s)| (id.clone(), s.title.clone())).collect();
+        if titles != self.model.page_titles {
+            self.model.page_titles = titles;
+            changed = true;
+        }
         let mut saved = false;
-        for (id, url) in urls {
+        for (id, url, loading) in urls {
             let props = self.model.tab_of(&id).and_then(|t| t.root.find(&id)).and_then(|n| match n.content() {
                 Some(Content::Mod { props, .. }) => Some(props.clone()),
                 _ => None,
             });
-            if let Some(url) = props.and_then(|p| crate::browser_state::url_to_store(&p, &url)) {
+            if let Some(url) = props.and_then(|p| crate::browser_state::url_to_store(&p, &url, loading)) {
                 saved |= self.model.set_mod_prop(&id, "url", json!(url));
             }
         }

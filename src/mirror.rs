@@ -263,6 +263,27 @@ mod tests {
         assert_eq!(m.tab("t").unwrap().zoomed, None);
     }
     #[test]
+    fn a_browser_pane_keeps_its_url_through_save_and_load() {
+        use crate::layout::{Content, Node};
+        let mut m = model();
+        m.split_with("p", Axis::Row, Node::block("web", Content::Mod { name: "browser".into(), props: serde_json::json!({ "url": "https://a.test/" }) }));
+        // The poll follows the page: a changed url is stored, the same one again is not.
+        assert!(m.set_mod_prop("web", "url", serde_json::json!("https://a.test/next#part")));
+        assert!(!m.set_mod_prop("web", "url", serde_json::json!("https://a.test/next#part")));
+        assert!(!m.set_mod_prop("missing", "url", serde_json::json!("x")));
+        // What the core stores is JSON; a fresh model (an app restart) reads it back.
+        let stored = serde_json::to_string(&Document::capture(&m, None)).unwrap();
+        let mut restored = Model::default();
+        serde_json::from_str::<Document>(&stored).unwrap().replace(&mut restored, None);
+        let tab = restored.tab_of("web").unwrap();
+        let Some(Content::Mod { name, props }) = tab.root.find("web").and_then(|n| n.content()) else { panic!("browser pane lost") };
+        assert_eq!(name, "browser");
+        assert_eq!(props, &serde_json::json!({ "url": "https://a.test/next#part" }));
+        // The restored pane's address is what its view opens: nothing differs, so nothing is saved.
+        assert_eq!(crate::browser_state::url_to_store(props, "https://a.test/next#part", false), None);
+        assert_eq!(Document::capture(&restored, None), Document::capture(&m, None));
+    }
+    #[test]
     fn remote_roundtrip_qualifies_only_identity_not_mod_props() {
         let mut m = model();
         m.split_with("p", Axis::Row, Node::block("mod", Content::Mod { name: "test".into(), props: serde_json::json!({"terminal":"t1"}) }));

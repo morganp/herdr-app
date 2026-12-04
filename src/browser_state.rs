@@ -34,13 +34,33 @@ impl BrowserState {
 }
 
 /// The url to store in a pane's props when the page moved to `current`: `None`
-/// when it is empty (nothing committed yet) or already what the props say.
-pub fn url_to_store(props: &Value, current: &str) -> Option<String> {
+/// when it is empty (nothing committed yet), already what the props say, or
+/// `about:blank` while a load is under way and the props hold a real address
+/// (a web view shows blank between pages). Fragment-only changes are stored:
+/// they are part of the address and settle after one save, as any equal url does.
+pub fn url_to_store(props: &Value, current: &str, loading: bool) -> Option<String> {
     let current = current.trim();
-    if current.is_empty() || props.get("url").and_then(Value::as_str) == Some(current) {
+    let stored = props.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty());
+    if current.is_empty() || stored == Some(current) {
+        return None;
+    }
+    if loading && current == "about:blank" && stored.is_some() {
         return None;
     }
     Some(current.to_owned())
+}
+
+/// What an unnamed tab with a browser pane is called: the page title (first
+/// line), else the address' host, else "Browser".
+pub fn tab_label(title: &str, url: &str) -> String {
+    let title = title.lines().map(str::trim).find(|l| !l.is_empty());
+    if let Some(title) = title {
+        return title.to_owned();
+    }
+    let rest = url.trim().split_once("://").map_or("", |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    if host.is_empty() { "Browser".to_owned() } else { host.to_owned() }
 }
 
 #[cfg(test)]
@@ -73,9 +93,36 @@ mod tests {
     #[test]
     fn props_url_follows_the_page_only_when_it_differs() {
         let props = json!({ "url": "https://a.test/" });
-        assert_eq!(url_to_store(&props, "https://a.test/"), None);
-        assert_eq!(url_to_store(&props, " "), None);
-        assert_eq!(url_to_store(&props, "https://a.test/next"), Some("https://a.test/next".into()));
-        assert_eq!(url_to_store(&Value::Null, "https://b.test/"), Some("https://b.test/".into()));
+        assert_eq!(url_to_store(&props, "https://a.test/", false), None);
+        assert_eq!(url_to_store(&props, " ", false), None);
+        assert_eq!(url_to_store(&props, "https://a.test/next", false), Some("https://a.test/next".into()));
+        assert_eq!(url_to_store(&Value::Null, "https://b.test/", false), Some("https://b.test/".into()));
+    }
+
+    #[test]
+    fn blank_pages_and_repeats_are_not_stored() {
+        let props = json!({ "url": "https://a.test/x" });
+        // Between pages a web view reports about:blank: keep the real address.
+        assert_eq!(url_to_store(&props, "about:blank", true), None);
+        // A person who goes to about:blank on purpose gets it once it has loaded.
+        assert_eq!(url_to_store(&props, "about:blank", false), Some("about:blank".into()));
+        // Nothing stored yet: blank may be the first value.
+        assert_eq!(url_to_store(&json!({}), "about:blank", true), Some("about:blank".into()));
+        assert_eq!(url_to_store(&json!({ "url": "" }), "", true), None);
+        // A fragment change is a change, once; the same address again is not.
+        assert_eq!(url_to_store(&props, "https://a.test/x#top", false), Some("https://a.test/x#top".into()));
+        assert_eq!(url_to_store(&json!({ "url": "https://a.test/x#top" }), "https://a.test/x#top", true), None);
+        // Whitespace around the stored value does not make it look changed.
+        assert_eq!(url_to_store(&json!({ "url": " https://a.test/x " }), "https://a.test/x", false), None);
+    }
+
+    #[test]
+    fn tab_label_prefers_title_then_host_then_browser() {
+        assert_eq!(tab_label("  Rust docs \nmore", "https://doc.rust-lang.org/std"), "Rust docs");
+        assert_eq!(tab_label("", "https://user:pw@example.com:8080/a?b#c"), "example.com:8080");
+        assert_eq!(tab_label("  ", "http://localhost:3000"), "localhost:3000");
+        assert_eq!(tab_label("", "https://a.test#frag"), "a.test");
+        assert_eq!(tab_label("", "about:blank"), "Browser");
+        assert_eq!(tab_label("", ""), "Browser");
     }
 }

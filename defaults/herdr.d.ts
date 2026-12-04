@@ -114,6 +114,8 @@ export interface TabInfo {
   name: string;
   /** Someone named it (tab.rename, tab.new {name}). */
   named: boolean;
+  /** Unnamed, and `name` is the page title of its focused browser pane (else the address' host, else "Browser"). */
+  page: boolean;
   /** The one its space shows. */
   active: boolean;
   /** Most urgent agent status in it, or null. */

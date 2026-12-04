@@ -29,7 +29,12 @@ overlays paint on top, and it hides itself when not painted.
 - [x] Manual window check of Phase 2 (user confirmed 2026-12-04: buttons, address dialog, title/url updates, rename dialog)
 
 ## Phase 3: persistence
-- [ ] Remember each pane's URL; restore on start; drop views when panes close
+- [x] Remember each pane's URL (`props.url` follows the page; `url_to_store` skips empty, unchanged and loading about:blank; `set_mod_prop` reports no change, so no save; fragment changes are stored once)
+- [x] Restore on start: core doc -> `Document::replace` -> `sync_browsers` opens `props.url` once per pane id (test: `a_browser_pane_keeps_its_url_through_save_and_load`)
+- [x] Drop views when a pane, tab or space closes (`sync_browsers` retains by pane id, `poll_browsers` prunes states and titles); moved panes keep their id and view; `BrowserView` Drop stops loading and blanks the page so media stops
+- [x] Unnamed tab with a focused browser pane is named after the page title (else host, else "Browser") from `Model::tab_name`; `tab.page` flag; `tabs` and `sheet-tabs` mods use it; saved name untouched
+- [ ] Manual window check of Phase 3 (restart)
+- [ ] Later: persist back/forward history and scroll position (not done on purpose)
 
 ## Phase 4: input, focus, overlays
 - [ ] Click into page focuses the pane; `pane.go` / restore focus reach the web view

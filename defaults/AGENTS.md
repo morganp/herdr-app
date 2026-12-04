@@ -843,6 +843,10 @@ The main ones:
   `panes()[i].browser`: `{url, title, loading, can_go_back, can_go_forward, progress}`
   (null for other panes), and the pane's `props.url` follows the page. The `pane`
   header mod shows back/forward/reload and the address for browser panes.
+  The saved `props.url` brings the page back after a restart. An unnamed tab
+  whose focused pane is a browser is called after the page title (else the
+  address' host, else "Browser"): `tabs()[i].page` is true then, `name` holds
+  it, and `tab.rename` with a name still wins.
   `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
   `terminal.peek {terminal}` (peek over the tab, with keep-as-tab and close),
   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;

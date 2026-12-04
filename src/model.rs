@@ -92,6 +92,8 @@ pub struct Model {
     seq: u64,
     /// Where each terminal works now: its repo (worktrees included) and branch.
     pub folder_info: HashMap<String, FolderInfo>,
+    /// The live page title of each browser pane that has one (not saved).
+    pub page_titles: HashMap<String, String>,
 }
 
 /// Herdr's attention priority: blocked > done > working > idle > nothing.
@@ -261,12 +263,16 @@ impl Model {
         self.tabs().find(|c| c.root.find(node).is_some())
     }
 
-    /// Sets one key of a mod pane's props (the browser's current url). False when no mod pane has the id.
+    /// Sets one key of a mod pane's props (the browser's current url). False
+    /// when no mod pane has the id or the key already holds the value (nothing to save).
     pub fn set_mod_prop(&mut self, pane: &str, key: &str, value: Value) -> bool {
         let Some(node) = self.tab_of_mut(pane).and_then(|t| t.root.find_mut(pane)) else { return false };
         let Kind::Block { content: Content::Mod { props, .. } } = &mut node.kind else { return false };
         if !props.is_object() {
             *props = json!({});
+        }
+        if props.get(key) == Some(&value) {
+            return false;
         }
         props[key] = value;
         true
@@ -290,12 +296,31 @@ impl Model {
         folder_name(&folder, home)
     }
 
-    /// What a tab is called: its name, else its place in its space (1, 2, ...).
-    pub fn tab_name(p: &Space, c: &Tab) -> String {
+    /// What a tab is called: its name, else the page of its focused browser
+    /// pane (`page_name`), else its place in its space (1, 2, ...).
+    pub fn tab_name(&self, p: &Space, c: &Tab) -> String {
         if !c.name.is_empty() {
             return c.name.clone();
         }
-        (p.tabs.iter().position(|x| x.id == c.id).unwrap_or(0) + 1).to_string()
+        if let Some(page) = self.page_name(c) {
+            return page;
+        }
+(p.tabs.iter().position(|x| x.id == c.id).unwrap_or(0) + 1).to_string()
+    }
+
+    /// The label of an unnamed tab whose focused pane is a browser: its page
+    /// title, else the address' host, else "Browser". None for any other tab.
+    pub fn page_name(&self, c: &Tab) -> Option<String> {
+        if !c.name.is_empty() {
+            return None;
+        }
+        let pane = c.focused_pane()?;
+        let Some(Content::Mod { name, props }) = c.root.find(&pane)?.content() else { return None };
+        if name != "browser" {
+            return None;
+        }
+        let url = props.get("url").and_then(Value::as_str).unwrap_or("");
+        Some(crate::browser_state::tab_label(self.page_titles.get(&pane).map_or("", String::as_str), url))
     }
 
     pub fn add_space(&mut self, id: &str, name: &str, folder: &str, ctx: Tab) {
@@ -686,8 +711,9 @@ pub fn space_json(m: &Model, p: &Space, index: usize, branch: Option<&str>, home
             json!({
                 "id": c.id,
                 "index": i + 1,
-                "name": Model::tab_name(p, c),
+                "name": m.tab_name(p, c),
                 "named": !c.name.is_empty(),
+                "page": m.page_name(c).is_some(),
                 "active": Some(&c.id) == active.as_ref(),
                 "status": m.rollup(&addresses(&c.root)),
                 "panes": c.root.panes().len(),
@@ -742,7 +768,7 @@ mod tests {
         assert_eq!(m.space_name(&p, "/home/me"), "notes");
         m.folder_info.insert("t1".into(), FolderInfo { top: "/src/herdr".into(), branch: Some("main".into()) });
         assert_eq!(m.space_name(&p, "/home/me"), "herdr");
-        let names: Vec<String> = p.tabs.iter().map(|c| Model::tab_name(&p, c)).collect();
+        let names: Vec<String> = p.tabs.iter().map(|c| m.tab_name(&p, c)).collect();
         assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), ["1", "review", "3"]);
         m.space_mut("p1").unwrap().name = "api".into();
         assert_eq!(m.space_name(m.space("p1").unwrap(), "/home/me"), "api");
@@ -889,6 +915,39 @@ mod tests {
         // Opening it again takes it off the recent list.
         m.add_space("p4", "web", "/src/web", Tab::new("c4", "x", "x4", "t4"));
         assert!(m.recent.is_empty());
+    }
+
+    #[test]
+    fn an_unnamed_browser_tab_takes_its_pages_title() {
+        let web = |url: &str| Node::block("w1", Content::Mod { name: "browser".into(), props: json!({ "url": url }) });
+        let mut m = model_with_one();
+        m.add_tab("p1", Tab::with_pane("c2", "", web("https://docs.test/a")));
+        let name = |m: &Model| {
+            let p = m.space("p1").unwrap();
+            m.tab_name(p, m.tab("c2").unwrap())
+        };
+        assert_eq!(name(&m), "docs.test");
+        m.page_titles.insert("w1".into(), "The Docs".into());
+        assert_eq!(name(&m), "The Docs");
+        assert_eq!(m.page_name(m.tab("c2").unwrap()).as_deref(), Some("The Docs"));
+        // A person's name wins; clearing it goes back to the live title, saved name untouched.
+        m.tab_mut("c2").unwrap().name = "mine".into();
+        assert_eq!(name(&m), "mine");
+        assert_eq!(m.page_name(m.tab("c2").unwrap()), None);
+        m.tab_mut("c2").unwrap().name.clear();
+        assert_eq!(name(&m), "The Docs");
+        // A terminal tab keeps its number.
+        let p = m.space("p1").unwrap();
+        assert_eq!(m.tab_name(p, m.tab("c1").unwrap()), "fix login");
+        m.tab_mut("c1").unwrap().name.clear();
+        let p = m.space("p1").unwrap();
+        assert_eq!(m.tab_name(p, m.tab("c1").unwrap()), "1");
+        // In space_json the tab says its name is a page title.
+        let json = space_json(&m, m.space("p1").unwrap(), 0, None, "/home/me");
+        assert_eq!(json["tabs"][1]["name"], "The Docs");
+        assert_eq!(json["tabs"][1]["page"], true);
+        assert_eq!(json["tabs"][1]["named"], false);
+        assert_eq!(json["tabs"][0]["page"], false);
     }
 
     #[test]
