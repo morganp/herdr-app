@@ -189,9 +189,14 @@ The mount is hidden (not in Finder or /Volumes) under `<app home>/remote/<machin
 
 Limits: extended attributes (tags, quarantine) are not kept on remote files, an absolute symlink resolves on the Mac, not on the machine, and a file replaced while another app has it open gives that app stale data. Design, security model and measurements are in [docs/remote-files.md](docs/remote-files.md); the commands are in the [command reference](docs/commands.md).
 
-### Personal mods
+### Files panel and sidebar changes
 
-The Files panel's right-click Open With, keyboard browsing and Finder-style enter, and a Machines sidebar heading, are in [`contrib/`](contrib/README.md) as clonable mods and a layout. They work on any build; copy them into your app home and pick the `main-plus` layout.
+This fork changes two shipped mods, so a fresh install has them with no setup:
+
+- **Files panel**: right-click a file for Open, Open With (a searchable list of installed apps), Reveal in Finder and Copy path. On a remote file it is first copied to `~/Library/Caches/herdr-open/<machine>/` with `hc exec cat`, then opened; edits are not sent back (for editing in place use the `remote-files` feature). Arrow keys, Home and End move the selection; Right and Left expand and collapse; Enter or Space previews a file; the selection is kept when you come back from a preview. Single click selects or expands, double click or Cmd-Down enters a folder or opens a file in its native app, Cmd-Up goes to the parent.
+- **Sidebar**: the list heading reads "Machines" and the big + opens Add machine (each machine keeps its own + for a new space).
+
+The code is in `defaults/mods/files`, `defaults/mods/files-menu` and `defaults/mods/sheet-side`. An existing install gets them on update unless you edited those mods; Herdr then moves your edited copy aside (`<name>-edited`) and restores the shipped one.
 
 Documentation checks also need [Bun](https://bun.sh): `just docs-check` checks generated pages and CLI examples; `just docs-generate` refreshes the reference pages.
 

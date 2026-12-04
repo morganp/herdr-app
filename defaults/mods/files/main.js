@@ -1,7 +1,7 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
+import { v_flex, h_flex, Editor, EditorState, ScrollHandle } from "gpui-base";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, openOverlay, home, notify } from "herdr";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -47,12 +47,29 @@ async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, 
   return null;
 }
 
+const sq = x => `'${String(x).replace(/'/g, `'\\''`)}'`;
+// Opens a file in its native app. A remote file is first copied to a local cache with `hc exec cat`.
+async function openNative(path, name, on) {
+  try {
+    let local = path;
+    if (on) {
+      const dir = `${home()}/Library/Caches/herdr-open/${on}${path.replace(/\/[^/]*$/, "")}`;
+      local = `${dir}/${name}`;
+      const r = await exec("sh", ["-c", `mkdir -p ${sq(dir)} && "$HOME/.local/bin/hc" exec --on ${sq(on)} --timeout 600 cat ${sq(path)} > ${sq(local + ".part")} && mv ${sq(local + ".part")} ${sq(local)}`], { timeout: 600000 });
+      if (r.code !== 0) throw new Error(r.stderr || "Download from remote failed");
+    }
+    const r = await exec(window()?.platform === "macos" ? "open" : "xdg-open", [local]);
+    if (r.code !== 0) throw new Error(r.stderr || "open failed");
+  } catch (e) { notify({ title: "Cannot open file", body: String(e.message ?? e), level: "error" }); }
+}
+
 function location() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
+  return { cwd: navRoot.get(JSON.stringify({ on, space: space?.id })) ?? (pane?.cwd || f?.cwd || space?.folder), on, space: space?.id };
 }
+const navRoot = new Map(); // folders entered with double click or Cmd-Down, per machine and space
 const key = () => JSON.stringify(location());
 const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
@@ -86,6 +103,7 @@ async function directory(path, on) {
 export default class Files extends View {
   init(_props, cx) {
     this.saved = new Map();
+    this.handle = cx.focus_handle(); this.scroll = ScrollHandle.new(); this.sel = null; this.flat = []; this.reveal = false;
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
@@ -141,12 +159,12 @@ export default class Files extends View {
     const visiting = next !== this.context?.key;
     if (visiting) {
       if (this.context) {
-        this.saved.set(this.context.key, { folders: this.folders, file: this.file });
+        this.saved.set(this.context.key, { folders: this.folders, file: this.file, sel: this.sel });
         this.context.watch?.pending?.cancel();
       }
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.show(null); this.error = null; this.limited = false;
+      this.pending = new Set(); this.marks = {}; this.show(null); this.error = null; this.limited = false; this.sel = saved?.sel ?? null; this.reveal = true;
       this.loading = false;
       if (saved?.file) this.show(saved.file, cx);
     }
@@ -212,6 +230,7 @@ export default class Files extends View {
 
   toggle(path, cx) {
     if (this.folders.has(path)) {
+      if (this.sel?.startsWith(path + "/")) this.sel = path;
       for (const folder of [...this.folders]) if (folder === path || folder.startsWith(path + "/")) {
         this.folders.delete(folder);
         this.entries.delete(folder);
@@ -250,13 +269,90 @@ export default class Files extends View {
     });
   }
 
+  key(e, cx) {
+    if (this.file) {
+      if (["escape", "backspace", "left"].includes(e.key)) { this.show(null); this.reveal = true; cx.notify(); cx.stop_propagation(); }
+      return;
+    }
+    if (e.modifiers.platform && e.key === "up") return this.up(cx), cx.stop_propagation();
+    const flat = this.flat;
+    if (!flat.length) return;
+    let i = flat.findIndex(r => r.path === this.sel);
+    const row = flat[i], parentOf = p => p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : null;
+    if (e.modifiers.platform && e.key === "down") {
+      if (!row) return;
+      if (row.dir) this.enter(row.path, cx); else openNative(under(this.root, row.path), row.path.split("/").pop(), this.on);
+      return cx.stop_propagation();
+    }
+    switch (e.key) {
+      case "space": if (row && !row.dir) { this.show(row.path, cx); return this.stop(cx); } return;
+      case "down": i = Math.min(flat.length - 1, i + 1); break;
+      case "up": i = i < 0 ? 0 : Math.max(0, i - 1); break;
+      case "home": i = 0; break;
+      case "end": i = flat.length - 1; break;
+      case "right":
+        if (!row) { i = 0; break; }
+        if (row.dir && !row.open) { this.toggle(row.path, cx); return this.stop(cx); }
+        if (row.dir && row.open && flat[i + 1]?.path.startsWith(row.path + "/")) { i += 1; break; }
+        if (!row.dir) { this.show(row.path, cx); return this.stop(cx); }
+        return;
+      case "left": {
+        if (!row) return;
+        if (row.dir && row.open) { this.toggle(row.path, cx); return this.stop(cx); }
+        const parent = parentOf(row.path);
+        if (parent === null) return;
+        i = flat.findIndex(r => r.path === parent); break;
+      }
+      case "enter":
+        if (!row) return;
+        if (row.dir) this.toggle(row.path, cx); else this.show(row.path, cx);
+        return this.stop(cx);
+      default: return;
+    }
+    if (i < 0) return;
+    this.sel = flat[i].path; this.reveal = true;
+    this.stop(cx);
+  }
+
+  // Makes `root` the top folder shown (Finder's "enter"), keeping the terminal's own folder untouched.
+  go(root, cx, select) {
+    const { on, space } = location();
+    navRoot.set(JSON.stringify({ on, space }), root);
+    this.saved.delete(key());
+    this.context?.watch?.pending?.cancel();
+    this.context = null;
+    this.refresh(cx);
+    this.sel = select ?? null; this.reveal = true;
+    cx.notify();
+  }
+
+  enter(path, cx) { this.go(under(this.root, path), cx); }
+
+  up(cx) {
+    const root = this.root;
+    if (!root || root === "/") return;
+    const parent = root.replace(/\/+$/, "").replace(/\/[^/]*$/, "") || "/";
+    this.go(parent, cx, root.replace(/\/+$/, "").split("/").pop());
+  }
+
+  stop(cx) { cx.stop_propagation(); cx.notify(); }
+
   rows(prefix, depth, out, t) {
     if (out.length >= TOTAL || depth > 40) return out;
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
-      out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+      this.flat.push({ path, dir: entry.dir, open, depth });
+      const picked = this.sel === path;
+      out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().when(picked, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+        .on_click((e, cx) => {
+          this.sel = path; this.handle.focus();
+          if (e.click_count >= 2) {
+            if (entry.dir) this.enter(path, cx); else openNative(under(this.root, path), entry.name, this.on);
+          } else if (entry.dir) this.toggle(path, cx);
+          else cx.notify();
+        })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.sel = path; cx.notify(); openOverlay({ mod: "files-menu", kind: "popup", width: 240, height: entry.dir ? 110 : 380, props: { path: under(this.root, path), name: entry.name, dir: entry.dir, on: this.on } }); })
         .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
@@ -272,15 +368,22 @@ export default class Files extends View {
     const t = theme();
     const font = this.code ? settings() : null;
     const bare = props()?.bare === true;
-    return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+    this.flat = [];
+    const list = this.file ? [] : this.rows("", 0, [], t);
+    if (this.reveal && !this.file) {
+      const at = this.flat.findIndex(r => r.path === this.sel);
+      if (at >= 0) { this.scroll.scroll_to_item(at); this.reveal = false; }
+    }
+    return v_flex().id("files").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx)).size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
         .when(bare, el => el.text_size(12.5))
         .when(!bare, el => el.border_b(1).border_color(t.border))
-        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
+        .when(!this.file && this.root && this.root !== "/", el => el.child(div().id("files-up").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => this.up(cx)).child("↑")))
+        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); this.reveal = true; cx.notify(); }).child("←")))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
-      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
+      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).p(6).children(list)
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
       .when(Boolean(this.file), el => el.child(this.code
