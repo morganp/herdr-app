@@ -463,6 +463,10 @@ pub struct AppWindow {
     /// view could not be made, so it is not retried every frame.
     #[cfg(all(feature = "browser", target_os = "macos"))]
     browsers: HashMap<String, Option<Entity<crate::browser::BrowserView>>>,
+    /// Web views WebKit made for a page's `window.open`, by the pane that will show
+    /// each. `sync_browsers` hosts them in place of loading an address.
+    #[cfg(all(feature = "browser", target_os = "macos"))]
+    popups: HashMap<String, objc2::rc::Retained<objc2_web_kit::WKWebView>>,
     /// What each browser pane's page reports (pane id), for the pane snapshot mods read.
     browser_states: HashMap<String, crate::browser_state::BrowserState>,
     /// The browser pane whose web view held the keyboard at the last frame.
@@ -611,6 +615,8 @@ impl AppWindow {
             swapped: HashMap::new(),
             #[cfg(all(feature = "browser", target_os = "macos"))]
             browsers: HashMap::new(),
+            #[cfg(all(feature = "browser", target_os = "macos"))]
+            popups: HashMap::new(),
             browser_states: HashMap::new(),
             browser_focused: None,
             float_drag: None,
@@ -6310,6 +6316,37 @@ impl AppWindow {
             return;
         }
         let mut changed = false;
+        let mut saved = false;
+        // A page's popups (a sign-in window) open as a pane beside it; a page that
+        // closes itself closes its pane.
+        let mut events: Vec<(String, crate::browser::PageEvent)> = Vec::new();
+        for (id, view) in &self.browsers {
+            let Some(view) = view else { continue };
+            events.extend(view.read(cx).take_events().into_iter().map(|e| (id.clone(), e)));
+        }
+        for (pane, event) in events {
+            match event {
+                crate::browser::PageEvent::Popup(web) => {
+                    let split = self.split_mod(Some(pane), Axis::Row, "browser".into(), json!({ "url": "about:blank" }));
+                    if let Err(e) = &split {
+                        tracing::warn!("browser pane: could not open a popup pane: {e}");
+                    }
+                    if let Some(new) = split.ok().and_then(|r| r["pane"].as_str().map(str::to_owned)) {
+                        self.popups.insert(new, web);
+                        changed = true;
+                        saved = true;
+                    }
+                }
+                crate::browser::PageEvent::Close => {
+                    if self.model.tab_of(&pane).is_some_and(|t| t.root.panes().len() > 1) {
+                        self.model.remove_pane(&pane);
+                        self.browsers.remove(&pane);
+                        changed = true;
+                        saved = true;
+                    }
+                }
+            }
+        }
         let mut urls: Vec<(String, String, bool)> = Vec::new();
         for (id, view) in &self.browsers {
             let Some(view) = view else { continue };
@@ -6331,7 +6368,6 @@ impl AppWindow {
             self.model.page_titles = titles;
             changed = true;
         }
-        let mut saved = false;
         for (id, url, loading) in urls {
             let props = self.model.tab_of(&id).and_then(|t| t.root.find(&id)).and_then(|n| match n.content() {
                 Some(Content::Mod { props, .. }) => Some(props.clone()),
@@ -6367,7 +6403,10 @@ impl AppWindow {
         self.browsers.retain(|id, _| wanted.iter().any(|(w, _)| w == id));
         for (id, url) in wanted {
             if !self.browsers.contains_key(&id) {
-                let view = crate::browser::BrowserView::new(&url, window, cx);
+                let view = match self.popups.remove(&id) {
+                    Some(web) => crate::browser::BrowserView::adopt(web, window, cx),
+                    None => crate::browser::BrowserView::new(&url, window, cx),
+                };
                 self.browsers.insert(id, view);
             }
         }

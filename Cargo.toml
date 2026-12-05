@@ -77,7 +77,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSDockTile", "NSResponder"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
 # Only for the `browser` feature (WKWebView panes); see [features].
-objc2-web-kit = { version = "0.3.2", default-features = false, optional = true, features = ["objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKNavigation"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, optional = true, features = ["objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKNavigation", "WKUIDelegate", "WKNavigationAction", "WKWindowFeatures"] }
 # Only for the `remote-files` feature; see [features] and docs/remote-files.md.
 nfsserve = { version = "0.11", optional = true }
 russh-sftp = { version = "4", optional = true }

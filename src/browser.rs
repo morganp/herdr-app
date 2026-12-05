@@ -6,30 +6,96 @@
 
 use gpui::{App, Context, Entity, FocusHandle, Focusable, IntoElement, NativeView, Render, Window, div, prelude::*};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::msg_send;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2::MainThreadMarker;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
-use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+use objc2_web_kit::{WKNavigationAction, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures};
 use crate::browser_state::BrowserState;
 use crate::commands::BrowserAction;
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
 /// Where a browser pane goes when its props carry no `url`.
 const DEFAULT_URL: &str = "https://herdr.dev";
 
+/// Appended to the web view's user agent. A bare WKWebView sends no `Version/x
+/// Safari/x` suffix, and sites such as Google sign-in treat that as an embedded
+/// browser and refuse it. This makes the page see an ordinary Safari.
+const USER_AGENT_APP: &str = "Version/17.0 Safari/605.1.15";
+
 /// The URL a `{ "mod": "browser", "props": { "url": ... } }` block opens.
 pub fn url_from_props(props: &Value) -> &str {
     props.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty()).unwrap_or(DEFAULT_URL)
+}
+
+/// What a page asked for beyond itself, read by the window with `take_events`.
+pub enum PageEvent {
+    /// `window.open` (a sign-in popup, a `target=_blank` link): WebKit made this
+    /// web view for it and the page keeps a link to it as `window.opener`, so
+    /// the window must show this very view, not load its address elsewhere.
+    Popup(Retained<WKWebView>),
+    /// `window.close()`: the page is done and its pane should go.
+    Close,
+}
+
+type Events = Rc<RefCell<Vec<PageEvent>>>;
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and this class has no Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Events]
+    struct PageDelegate;
+
+    unsafe impl NSObjectProtocol for PageDelegate {}
+
+    unsafe impl WKUIDelegate for PageDelegate {
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn webView_createWebViewWithConfiguration_forNavigationAction_windowFeatures(
+            &self,
+            _web_view: &WKWebView,
+            configuration: &WKWebViewConfiguration,
+            action: &WKNavigationAction,
+            _features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            // SAFETY: a plain property read on the action WebKit passed in.
+            let target = unsafe { action.request().URL() }.and_then(|u| u.absoluteString()).map(|s| s.to_string());
+            tracing::info!("browser pane: page asked for a popup: {target:?}");
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
+            // SAFETY: WebKit calls this on the main thread; the configuration is the one
+            // it asks us to build the new view with (it carries the opener's settings).
+            let popup = unsafe { WKWebView::initWithFrame_configuration(self.mtm().alloc::<WKWebView>(), frame, configuration) };
+            self.ivars().borrow_mut().push(PageEvent::Popup(popup.clone()));
+            Some(popup)
+        }
+
+        #[unsafe(method(webViewDidClose:))]
+        fn webViewDidClose(&self, _web_view: &WKWebView) {
+            tracing::info!("browser pane: page closed its popup");
+            self.ivars().borrow_mut().push(PageEvent::Close);
+        }
+    }
+);
+
+impl PageDelegate {
+    fn new(mtm: MainThreadMarker, events: Events) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(events);
+        // SAFETY: NSObject's init on a freshly allocated instance.
+        unsafe { msg_send![super(this), init] }
+    }
 }
 
 pub struct BrowserView {
     native: NativeView,
     // Keeps the web view alive next to the NativeView, which retains it too.
     web: Retained<WKWebView>,
+    /// Receives the page's popup and close requests. WebKit holds its delegate weakly.
+    _delegate: Retained<PageDelegate>,
+    events: Events,
     /// The corner radius (points) last given to the web view's layer.
     radius: Cell<f32>,
 }
@@ -43,8 +109,33 @@ impl BrowserView {
         // SAFETY: called on the main thread with a freshly made configuration.
         let web = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
+            config.setApplicationNameForUserAgent(Some(&NSString::from_str(USER_AGENT_APP)));
             WKWebView::initWithFrame_configuration(mtm.alloc::<WKWebView>(), frame, &config)
         };
+        Self::host(mtm, web, Some(url), window, cx)
+    }
+
+    /// Hosts a web view WebKit made for a page's `window.open`. It keeps the
+    /// page it was opened with, so nothing is loaded.
+    pub fn adopt(web: Retained<WKWebView>, window: &mut Window, cx: &mut App) -> Option<Entity<Self>> {
+        Self::host(MainThreadMarker::new()?, web, None, window, cx)
+    }
+
+    fn host(mtm: MainThreadMarker, web: Retained<WKWebView>, url: Option<&str>, window: &mut Window, cx: &mut App) -> Option<Entity<Self>> {
+        let events = Events::default();
+        let delegate = PageDelegate::new(mtm, events.clone());
+        // SAFETY: the web view is live and this is the main thread; WebKit keeps the delegate weakly.
+        unsafe { web.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+        // Debug builds only: lets Safari's Develop menu attach to the page (macOS 13.3 and
+        // later), to read its console and network errors. A release build keeps the page
+        // closed to other tools. Older systems do not have the setter.
+        // SAFETY: the selector is checked before it is sent.
+        unsafe {
+            let can: bool = msg_send![&*web, respondsToSelector: objc2::sel!(setInspectable:)];
+            if cfg!(debug_assertions) && can {
+                let _: () = msg_send![&*web, setInspectable: true];
+            }
+        }
         let view = NonNull::new(Retained::as_ptr(&web).cast_mut().cast::<c_void>())?;
         // SAFETY: `view` is a live NSView (WKWebView) that is in no hierarchy yet.
         // GPUI retains it and owns its frame, visibility and superview from here.
@@ -62,9 +153,16 @@ impl BrowserView {
         native.reserve_action::<crate::macos::HideOthers>();
         native.reserve_action::<crate::macos::ShowAll>();
         native.reserve_action::<crate::macos::Settings>();
-        let browser = Self { native, web, radius: Cell::new(0.0) };
-        browser.navigate(url);
+        let browser = Self { native, web, _delegate: delegate, events, radius: Cell::new(0.0) };
+        if let Some(url) = url {
+            browser.navigate(url);
+        }
         Some(cx.new(|_| browser))
+    }
+
+    /// Popups and close requests the page made since the last call.
+    pub fn take_events(&self) -> Vec<PageEvent> {
+        std::mem::take(&mut *self.events.borrow_mut())
     }
 
     /// What the page shows now: read from the web view on the main thread.
