@@ -3053,7 +3053,9 @@ impl AppWindow {
         Ok(json!({ "pane": new, "terminal": addr }))
     }
 
-    /// `browser.open`: a browser mod pane as a new tab or beside the focused pane.
+    /// `browser.open`: a browser mod pane as a new tab or beside a pane. The pane is `pane`, else the one
+    /// showing `terminal` (the CLI sends `$HC_TERMINAL_ID`, so a page opens in the caller's own space),
+    /// else the focused one. A new tab goes in `space`, else the target pane's space, else the shown one.
     fn open_browser(&mut self, a: &Value) -> Result<Value, String> {
         if !cfg!(all(feature = "browser", target_os = "macos")) {
             return Err("browser not available in this build".into());
@@ -3061,10 +3063,19 @@ impl AppWindow {
         let url = crate::commands::browser_url(Self::arg(a, "url").unwrap_or_default())?;
         let place = crate::commands::browser_place(Self::arg(a, "place"))?;
         let props = json!({ "url": url });
+        // An explicit pane must exist. A terminal that is gone (a stale $HC_TERMINAL_ID) falls back to the focused pane.
+        let target = match Self::owned(a, "pane") {
+            Some(p) if self.model.tab_of(&p).is_none() => return Err(format!("no pane {p:?}")),
+            Some(p) => Some(p),
+            None => Self::arg(a, "terminal").and_then(|t| self.model.pane_of(t)),
+        };
         match place {
-            "tab" => self.new_mod_tab(None, "", "browser".into(), props, true),
-            "down" => self.split_mod(None, Axis::Column, "browser".into(), props),
-            _ => self.split_mod(None, Axis::Row, "browser".into(), props),
+            "tab" => {
+                let space = Self::owned(a, "space").or_else(|| target.as_ref().and_then(|p| self.model.space_of(p)).map(|s| s.id.clone()));
+                self.new_mod_tab(space, "", "browser".into(), props, true)
+            }
+            "down" => self.split_mod(target, Axis::Column, "browser".into(), props),
+            _ => self.split_mod(target, Axis::Row, "browser".into(), props),
         }
     }
 
@@ -6015,7 +6026,7 @@ fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
         "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
-        "browser.open" => AppWindow::arg(args, "place") != Some("tab"),
+        "browser.open" => AppWindow::arg(args, "place") != Some("tab") && AppWindow::arg(args, "pane").is_none() && AppWindow::arg(args, "terminal").is_none(),
         "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.navigate" => AppWindow::arg(args, "pane").is_none(),
         "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
@@ -10186,6 +10197,8 @@ export default class Probe extends View { render() { return div().child("probe")
         assert!(super::needs_model_pane("browser.open", &json!({"url": "x"})));
         assert!(super::needs_model_pane("browser.open", &json!({"place": "down"})));
         assert!(!super::needs_model_pane("browser.open", &json!({"place": "tab"})));
+        assert!(!super::needs_model_pane("browser.open", &json!({"url": "x", "terminal": "m/t1"})));
+        assert!(!super::needs_model_pane("browser.open", &json!({"url": "x", "pane": "p1"})));
         for name in ["terminal.open", "terminal.keep"] {
             for place in ["right", "down"] {
                 assert!(super::needs_model_pane(name, &json!({"place": place})), "{name} {place}");

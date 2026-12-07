@@ -104,7 +104,17 @@ pub fn client(args: &[String]) -> i32 {
         [verb] if verb == "ls" => json!({ "ls": true }),
         [verb, message] if verb == "feedback" => json!({ "do": "app.feedback", "args": { "message": message, "from": "agent" } }),
         [verb, command, rest @ ..] if verb == "do" => match parse_args(rest) {
-            Ok(a) => json!({ "do": command, "args": a }),
+            Ok(mut a) => {
+                // A page opens in the space of the terminal that asked for it, not wherever focus is now.
+                if command == "browser.open"
+                    && let (Some(obj), Ok(me)) = (a.as_object_mut(), std::env::var("HC_TERMINAL_ID"))
+                    && !me.is_empty()
+                    && !["pane", "terminal", "space"].iter().any(|k| obj.contains_key(*k))
+                {
+                    obj.insert("terminal".into(), json!(me));
+                }
+                json!({ "do": command, "args": a })
+            }
             Err(e) => return fail(&e),
         },
         _ => return fail("usage: herdr-app ls | herdr-app commands | herdr-app status | herdr-app shot [file.png] | herdr-app do <command> [--arg value ... | json]"),

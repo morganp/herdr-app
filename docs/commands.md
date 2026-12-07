@@ -134,12 +134,15 @@ Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the 
 
 ## `browser.open`
 
-Open a web page in a browser pane: as a new tab (place "tab"), or "right"/"down" of the focused pane (default "right"). A url without a scheme gets https://. Needs a build with the browser feature (macOS).
+Open a web page in a browser pane: as a new tab (place "tab"), or "right"/"down" of a pane (default "right"). The pane is `pane`, else the one showing `terminal`; herdr-app do fills in `$HC_TERMINAL_ID`, so the page opens in the space of the terminal that asked, else the focused pane. A new tab goes in `space`, else that pane's space. A url without a scheme gets https://. Needs a build with the browser feature (macOS).
 
 | Argument | Required |
 |---|---|
 | `url` | yes |
 | `place` | no |
+| `pane` | no |
+| `terminal` | no |
+| `space` | no |
 
 ## `browser.back`
 

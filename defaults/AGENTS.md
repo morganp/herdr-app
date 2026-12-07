@@ -839,8 +839,11 @@ The main ones:
   `remote.unmount {machine}`; a mount that takes longer than a few seconds
   answers "still connecting", call again; needs a build with the remote-files
   feature (macOS), else they fail with "not available in this build",
-  `browser.open {url, place?}` (a web page as a pane: place "tab", or "right"
-  (default) / "down" of the focused pane; a url without a scheme gets https://;
+  `browser.open {url, place?, pane?, terminal?, space?}` (a web page as a pane: place "tab", or "right"
+  (default) / "down" of a pane: `pane`, else the one showing `terminal`, which `herdr-app do` fills in
+  from `$HC_TERMINAL_ID`, so the page opens in the space of the terminal that asked and not
+  wherever focus is, else the focused pane; a new tab goes in `space`, else that pane's space;
+  a url without a scheme gets https://;
   needs a build with the browser feature, else it fails with "browser not
   available in this build"),
   `browser.back {pane?}`, `browser.forward`, `browser.reload`, `browser.stop`

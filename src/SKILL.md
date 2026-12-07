@@ -160,6 +160,8 @@ mod pane `{ "mod": "browser", "props": { "url": "https://..." } }`.
 
 ```sh
 herdr-app do browser.open --url localhost:3000 --place right   # tab | right | down
+# Opens in the space of the terminal that ran it ($HC_TERMINAL_ID), not wherever focus is.
+# Pick another with --pane <id> or, for place tab, --space <id>.
 herdr-app do browser.navigate --url example.com --pane p12
 herdr-app do browser.back --pane p12   # also forward, reload, stop
 ```
