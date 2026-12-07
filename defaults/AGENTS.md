@@ -848,7 +848,12 @@ The main ones:
   available in this build"),
   `browser.back {pane?}`, `browser.forward`, `browser.reload`, `browser.stop`
   and `browser.navigate {url?, pane?}` (all take `pane?`) drive a browser pane (default: the focused pane; an error when that is not a
-  browser pane; same "not available" error without the feature). `browser.navigate`
+  browser pane; same "not available" error without the feature). `browser.text {pane?, max?}`
+  returns `{pane, url, title, text, truncated}` (the page's visible text, at most `max`
+  characters, default 100000) and `browser.screenshot {pane?, path?}` saves a PNG of the page
+  (default path in the temp folder) and returns `{pane, url, title, path, width, height}`;
+  both answer only through `herdr-app do` (not from a mod's `run`), need the window drawn,
+  and are how an agent reads and sees a page (`herdr-app shot` shows a hole there). `browser.navigate`
   adds https:// to a bare address; a person's click or key without `url` is asked
   for one, starting at the current address. The pane's live page state is
   `panes()[i].browser`: `{url, title, loading, can_go_back, can_go_forward, progress}`

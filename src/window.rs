@@ -802,6 +802,19 @@ impl AppWindow {
                             let _ = reply.send(body);
                             continue;
                         }
+                        // Reading a page waits on WebKit: answered from here, so the window keeps painting.
+                        if let Some(name) = cmd.get("do").and_then(Value::as_str).filter(|n| matches!(*n, "browser.text" | "browser.screenshot")) {
+                            let (name, args) = (name.to_owned(), cmd.get("args").cloned().unwrap_or(Value::Null));
+                            let (tx, rx) = async_channel::bounded(1);
+                            let started = this.update_in(cx, |this, _, cx| this.browser_capture(&name, &args, tx, cx));
+                            let body = match started {
+                                Err(_) => break,
+                                Ok(Err(error)) => json!({ "error": error }),
+                                Ok(Ok(())) => rx.recv().await.unwrap_or_else(|_| json!({ "error": "the page did not answer" })),
+                            };
+                            let _ = reply.send(body);
+                            continue;
+                        }
                         Request::Control { cmd, reply }
                     }
                     other => other,
@@ -3101,6 +3114,63 @@ impl AppWindow {
         Ok(json!({ "pane": pane }))
     }
 
+    /// `browser.text` and `browser.screenshot`: ask a browser pane's web view for its text or a
+    /// picture of it. WebKit answers later, so the reply goes to `reply` and not to `self.reply`.
+    fn browser_capture(&mut self, name: &str, a: &Value, reply: async_channel::Sender<Value>, cx: &mut Context<Self>) -> Result<(), String> {
+        if !cfg!(all(feature = "browser", target_os = "macos")) {
+            return Err("browser not available in this build".into());
+        }
+        let pane = Self::owned(a, "pane").or_else(|| self.model.focused_pane()).ok_or("no pane")?;
+        let is_browser = self.model.tab_of(&pane).and_then(|t| t.root.find(&pane)).and_then(|n| n.content()).is_some_and(|c| matches!(c, Content::Mod { name, .. } if name == "browser"));
+        if !is_browser {
+            return Err(format!("{name}: pane {pane:?} is not a browser pane"));
+        }
+        #[cfg(all(feature = "browser", target_os = "macos"))]
+        {
+            let Some(Some(view)) = self.browsers.get(&pane) else { return Err(format!("{name}: pane {pane:?} has no web view")) };
+            let state = view.read(cx).state();
+            let (url, title) = (state.url, state.title);
+            if name == "browser.text" {
+                let max = match a.get("max") {
+                    None | Some(Value::Null) => 100_000,
+                    Some(v) => v.as_u64().filter(|m| *m > 0).ok_or("browser.text max is a positive number of characters")? as usize,
+                };
+                view.read(cx).read_text(move |text| {
+                    let body = match text {
+                        Ok(text) => {
+                            let truncated = text.chars().count() > max;
+                            let text: String = if truncated { text.chars().take(max).collect() } else { text };
+                            json!({ "pane": pane, "url": url, "title": title, "text": text, "truncated": truncated })
+                        }
+                        Err(error) => json!({ "error": error }),
+                    };
+                    let _ = reply.try_send(body);
+                });
+            } else {
+                let path = match Self::arg(a, "path") {
+                    Some(p) => std::path::absolute(p).map_err(|e| format!("cannot resolve {p:?}: {e}"))?,
+                    None => std::env::temp_dir().join(format!("herdr-app-browser-{pane}.png")),
+                };
+                if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("png")) {
+                    return Err("browser.screenshot path must end in .png".into());
+                }
+                view.read(cx).snapshot(path.clone(), move |shot| {
+                    let body = match shot {
+                        Ok((width, height)) => json!({ "pane": pane, "url": url, "title": title, "path": path, "width": width, "height": height }),
+                        Err(error) => json!({ "error": error }),
+                    };
+                    let _ = reply.try_send(body);
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(all(feature = "browser", target_os = "macos")))]
+        {
+            let _ = (reply, cx);
+            Ok(())
+        }
+    }
+
     /// A mod as a pane beside the target (a viewer next to the shell).
     fn split_mod(&mut self, pane: Option<String>, axis: Axis, name: String, props: Value) -> Result<Value, String> {
         let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to split")?;
@@ -3753,6 +3823,10 @@ impl AppWindow {
             "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.navigate" => {
                 let r = self.browser_command(name, a, cx);
                 self.answer(r);
+            }
+            "browser.text" | "browser.screenshot" => {
+                // The answer waits on the page: only `herdr-app do` (the control socket) gets it.
+                self.fail(format!("{name} answers through `herdr-app do {name}`"));
             }
             "terminal.keep" => {
                 let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), window, cx);
@@ -6027,7 +6101,7 @@ fn needs_model_pane(name: &str, args: &Value) -> bool {
         "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
         "browser.open" => AppWindow::arg(args, "place") != Some("tab") && AppWindow::arg(args, "pane").is_none() && AppWindow::arg(args, "terminal").is_none(),
-        "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.navigate" => AppWindow::arg(args, "pane").is_none(),
+        "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.navigate" | "browser.text" | "browser.screenshot" => AppWindow::arg(args, "pane").is_none(),
         "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
     }

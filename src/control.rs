@@ -56,7 +56,7 @@ fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
             }
         }
         Ok(cmd) => {
-            let timeout = Duration::from_secs(if cmd.get("shot").is_some() { 30 } else { 5 });
+            let timeout = Duration::from_secs(if cmd.get("shot").is_some() || cmd.get("do").and_then(Value::as_str).is_some_and(|n| n.starts_with("browser.")) { 30 } else { 5 });
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();
             let _ = tx.send_blocking(Request::Control { cmd, reply: reply_tx });
             reply_rx.recv_timeout(timeout).unwrap_or_else(|_| json!({ "error": "the window did not answer" }))

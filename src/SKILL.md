@@ -164,6 +164,8 @@ herdr-app do browser.open --url localhost:3000 --place right   # tab | right | d
 # Pick another with --pane <id> or, for place tab, --space <id>.
 herdr-app do browser.navigate --url example.com --pane p12
 herdr-app do browser.back --pane p12   # also forward, reload, stop
+herdr-app do browser.text --pane p12 --max 20000   # the page's visible text: url, title, text, truncated
+herdr-app do browser.screenshot --pane p12 --path /tmp/page.png   # a PNG of the page; look at it
 ```
 
 Without `--pane` they act on the focused pane, which must be a browser pane.
@@ -171,7 +173,9 @@ Without `--pane` they act on the focused pane, which must be a browser pane.
 `panes()[i].browser` (`url`, `title`, `loading`, `can_go_back`, `can_go_forward`,
 `progress`), and a tab without a name takes its page's title (`tabs()[i].page`).
 The page keeps its address across restarts, not its history. `herdr-app shot`
-shows a hole where the page is. Herdr's key bindings fire before the page;
+shows a hole where the page is: use `browser.screenshot` to see the page itself. Both
+read what the pane shows, so the window must be drawn (an occluded or minimised window
+answers "has no web view"). Herdr's key bindings fire before the page;
 typing and editing keys go to the page. Cmd+L asks for an address (`mod:browser`
 in `keys.json`).
 

@@ -185,6 +185,24 @@ Load a web address in a browser pane (default: the focused pane). A url without 
 | `url` | no |
 | `pane` | no |
 
+## `browser.text`
+
+Read the visible text of a browser pane's page (default: the focused pane), returned as `text` with `url` and `title`. `max` caps the characters returned (default 100000, `truncated` says if it cut). Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `max` | no |
+
+## `browser.screenshot`
+
+Save a picture of what a browser pane's page shows (default: the focused pane) as a PNG at `path` (default: a file in the temp folder) and return `path`, `width` and `height`, so an agent can look at it. Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `path` | no |
+
 ## `remote.mount`
 
 Make a machine's files reachable as local paths for native apps (`hc machine ls`), mounting them privately on first use: no Finder or /Volumes entry, no copies; only the bytes an app touches cross the network. Returns the private root path. Calling it again returns the same path. Needs a build with the remote-files feature (macOS).

@@ -40,7 +40,7 @@ sha2 = "0.10"
 
 [features]
 # WebKit browser panes (macOS only; a no-op elsewhere). Off by default.
-browser = ["dep:objc2-web-kit"]
+browser = ["dep:objc2-web-kit", "dep:block2"]
 # Files on saved machines as local paths: a loopback NFS server over SFTP (macOS only; a no-op elsewhere). Off by default.
 remote-files = ["dep:nfsserve", "dep:russh-sftp", "dep:tokio", "dep:async-trait"]
 
@@ -75,9 +75,10 @@ libc = "0.2"
 gpui_macos = { package = "gpui-pre-macos", version = "=0.3.14", features = ["render-to-image"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSDockTile", "NSResponder"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "NSError"] }
 # Only for the `browser` feature (WKWebView panes); see [features].
-objc2-web-kit = { version = "0.3.2", default-features = false, optional = true, features = ["objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKNavigation", "WKUIDelegate", "WKNavigationAction", "WKWindowFeatures"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, optional = true, features = ["objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKNavigation", "WKUIDelegate", "WKNavigationAction", "WKWindowFeatures", "WKSnapshotConfiguration", "block2"] }
+block2 = { version = "0.6", optional = true }
 # Only for the `remote-files` feature; see [features] and docs/remote-files.md.
 nfsserve = { version = "0.11", optional = true }
 russh-sftp = { version = "4", optional = true }

@@ -48,6 +48,8 @@ pub const COMMANDS: &[Command] = &[
     cmd("browser.reload", &[opt("pane")], "Reload a browser pane's page (default: the focused pane). Needs a build with the browser feature (macOS)."),
     cmd("browser.stop", &[opt("pane")], "Stop a browser pane's page from loading (default: the focused pane). Needs a build with the browser feature (macOS)."),
     cmd("browser.navigate", &[opt("url"), opt("pane")], "Load a web address in a browser pane (default: the focused pane). A url without a scheme gets https://. Without a url, a person is asked for one, starting from the current address. Needs a build with the browser feature (macOS)."),
+    cmd("browser.text", &[opt("pane"), opt("max")], "Read the visible text of a browser pane's page (default: the focused pane), returned as `text` with `url` and `title`. `max` caps the characters returned (default 100000, `truncated` says if it cut). Needs a build with the browser feature (macOS)."),
+    cmd("browser.screenshot", &[opt("pane"), opt("path")], "Save a picture of what a browser pane's page shows (default: the focused pane) as a PNG at `path` (default: a file in the temp folder) and return `path`, `width` and `height`, so an agent can look at it. Needs a build with the browser feature (macOS)."),
     cmd("remote.mount", &[req("machine")], "Make a machine's files reachable as local paths for native apps (`hc machine ls`), mounting them privately on first use: no Finder or /Volumes entry, no copies; only the bytes an app touches cross the network. Returns the private root path. Calling it again returns the same path. Needs a build with the remote-files feature (macOS)."),
     cmd("remote.path", &[req("machine"), req("path")], "The local path of a file on a machine (an absolute path there), mounting the machine first when needed. Hand it to a native app. Needs a build with the remote-files feature (macOS)."),
     cmd("remote.status", &[], "State of every machine's remote files: disconnected, connecting, connected or failed (with the last error), whether it is mounted, its private path, and the bytes moved. A mounted machine also has `health` (ok, degraded, recovering or failed) with `health_detail`: the reason, the last probe's time, result and latency, the last recovery action and its result, and the recovery count; a wedged mount is probed and recovered by itself. Machines never used are idle. Needs a build with the remote-files feature (macOS)."),
@@ -311,6 +313,16 @@ mod tests {
         assert_eq!(missing(open, &json!({})), Some("url"));
         assert_eq!(missing(open, &json!({ "url": "example.com" })), None);
         assert_eq!(shorthand(open, "example.com"), json!({ "url": "example.com" }));
+    }
+
+    #[test]
+    fn browser_capture_commands_are_listed() {
+        let text = find("browser.text").unwrap();
+        assert_eq!(text.args.iter().map(|a| a.name).collect::<Vec<_>>(), ["pane", "max"]);
+        assert!(text.args.iter().all(|a| !a.required));
+        let shot = find("browser.screenshot").unwrap();
+        assert_eq!(shot.args.iter().map(|a| a.name).collect::<Vec<_>>(), ["pane", "path"]);
+        assert!(shot.args.iter().all(|a| !a.required));
     }
 
     #[test]

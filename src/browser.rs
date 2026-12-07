@@ -9,14 +9,16 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2::MainThreadMarker;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
-use objc2_web_kit::{WKNavigationAction, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures};
+use block2::RcBlock;
+use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
+use objc2_web_kit::{WKNavigationAction, WKSnapshotConfiguration, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures};
 use crate::browser_state::BrowserState;
 use crate::commands::BrowserAction;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 
 /// Where a browser pane goes when its props carry no `url`.
@@ -87,6 +89,27 @@ impl PageDelegate {
         // SAFETY: NSObject's init on a freshly allocated instance.
         unsafe { msg_send![super(this), init] }
     }
+}
+
+/// PNG bytes and pixel size of an `NSImage`.
+///
+/// # Safety
+/// `image` is a live `NSImage`; main thread.
+unsafe fn png_of(image: &AnyObject) -> Result<(Vec<u8>, (u32, u32)), String> {
+    // TIFF -> bitmap rep -> PNG: the plain AppKit route, without more crate features.
+    let tiff: Option<Retained<AnyObject>> = msg_send![image, TIFFRepresentation];
+    let tiff = tiff.ok_or("the capture has no pixels")?;
+    let rep: Option<Retained<AnyObject>> = msg_send![objc2::class!(NSBitmapImageRep), imageRepWithData: &*tiff];
+    let rep = rep.ok_or("the capture is not a bitmap")?;
+    let (w, h): (isize, isize) = (msg_send![&*rep, pixelsWide], msg_send![&*rep, pixelsHigh]);
+    const PNG: usize = 4; // NSBitmapImageFileTypePNG
+    let props: Retained<AnyObject> = msg_send![objc2::class!(NSDictionary), dictionary];
+    let data: Option<Retained<AnyObject>> = msg_send![&*rep, representationUsingType: PNG, properties: &*props];
+    let data = data.ok_or("the capture could not be encoded as PNG")?;
+    let (ptr, len): (*const c_void, usize) = (msg_send![&*data, bytes], msg_send![&*data, length]);
+    // SAFETY: NSData keeps `len` bytes at `ptr` alive while `data` is held.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec();
+    Ok((bytes, (w.max(0) as u32, h.max(0) as u32)))
 }
 
 pub struct BrowserView {
@@ -192,6 +215,60 @@ impl BrowserView {
                 BrowserAction::Stop => self.web.stopLoading(),
                 BrowserAction::Navigate(url) => self.navigate(url),
             }
+        }
+    }
+
+    /// Reads the page's visible text (`document.body.innerText`) and hands it to `done`
+    /// on the main thread once the page has answered. `done` gets an error when the
+    /// page has no text (a PDF, a blank page) or the script failed.
+    pub fn read_text(&self, done: impl FnOnce(Result<String, String>) + 'static) {
+        let done = RefCell::new(Some(done));
+        let handler = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+            let Some(done) = done.borrow_mut().take() else { return };
+            // SAFETY: WebKit passes either null or live objects for the length of this call.
+            let result = unsafe {
+                if let Some(error) = error.as_ref() {
+                    Err(format!("the page refused to give its text: {}", error.localizedDescription()))
+                } else if let Some(value) = value.as_ref() {
+                    let is_string: bool = msg_send![value, isKindOfClass: objc2::class!(NSString)];
+                    if is_string {
+                        let text: &NSString = &*(value as *const AnyObject).cast::<NSString>();
+                        Ok(text.to_string())
+                    } else {
+                        Err("the page has no text".to_owned())
+                    }
+                } else {
+                    Err("the page has no text".to_owned())
+                }
+            };
+            done(result);
+        });
+        let script = NSString::from_str("document.body ? document.body.innerText : ''");
+        // SAFETY: the web view is live, this is the main thread, and the block is copied by WebKit.
+        unsafe { self.web.evaluateJavaScript_completionHandler(&script, Some(&handler)) };
+    }
+
+    /// Takes a picture of what the page shows now and writes it to `path` as a PNG;
+    /// `done` hears the pixel size or why it failed, on the main thread.
+    pub fn snapshot(&self, path: PathBuf, done: impl FnOnce(Result<(u32, u32), String>) + 'static) {
+        let done = RefCell::new(Some(done));
+        let handler = RcBlock::new(move |image: *mut objc2_app_kit::NSImage, error: *mut NSError| {
+            let Some(done) = done.borrow_mut().take() else { return };
+            // SAFETY: WebKit passes either null or live objects for the length of this call.
+            let result = unsafe {
+                match (image.as_ref(), error.as_ref()) {
+                    (_, Some(error)) => Err(format!("the page could not be captured: {}", error.localizedDescription())),
+                    (None, None) => Err("the page could not be captured".to_owned()),
+                    (Some(image), None) => png_of(image).and_then(|(png, size)| std::fs::write(&path, png).map(|()| size).map_err(|e| format!("cannot write {}: {e}", path.display()))),
+                }
+            };
+            done(result);
+        });
+        // SAFETY: the web view is live and this is the main thread; a default configuration
+        // captures the visible part of the page at its on-screen size.
+        unsafe {
+            let config = WKSnapshotConfiguration::new(MainThreadMarker::new().expect("main thread"));
+            self.web.takeSnapshotWithConfiguration_completionHandler(Some(&config), &handler);
         }
     }
 
