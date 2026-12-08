@@ -632,7 +632,7 @@ fn herdr_sidebar_renders_its_lists_and_menus(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
     for (props, expected) in [
-        (json!({"part":"spaces"}), "Spaces"),
+        (json!({"part":"spaces"}), "Machines"),
         (json!({"part":"agents"}), "Agents"),
         (json!({"part":"top"}), "Search"),
         (json!({"part":"foot"}), "This computer"),

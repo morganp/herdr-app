@@ -55,6 +55,12 @@ export default class FilesMenu extends View {
     this.input.on("change", (_e, cx) => { this.filter = this.input.value().toLowerCase(); this.at = 0; this.scroll.scroll_to_item(0); cx.notify(); });
     this.input.on("submit", (_e, cx) => { const a = this.matches()[this.at]; if (a) this.run(`app-${a}`, () => openFile(props(), a), cx); });
     this.handle = cx.focus_handle();
+  }
+
+  // Listed on the first Open With, not on every right-click.
+  loadApps(cx) {
+    if (this.loading) return;
+    this.loading = true;
     cx.spawn(async cx => { this.apps = await apps().catch(() => []); cx.notify(); });
   }
 
@@ -99,7 +105,7 @@ export default class FilesMenu extends View {
     return root
       .when(!p.dir, el => el.child(this.item("fm-open", "Open", t, () => openFile(p, null)))
         .child(h_flex().id("fm-with").h(30).px(8).flex_none().items_center().rounded(7).text_color(t.foreground).hover(s => s.bg(t.hover))
-          .on_click((_e, cx) => { this.with = true; this.input.focus(); cx.timer.after(300, () => this.input.focus()); cx.notify(); }).child(div().flex_1().child("Open With…")).child(div().text_color(t.dim).child("›")))
+          .on_click((_e, cx) => { this.with = true; this.loadApps(cx); this.input.focus(); cx.timer.after(300, () => this.input.focus()); cx.notify(); }).child(div().flex_1().child("Open With…")).child(div().text_color(t.dim).child("›")))
         .child(sep()))
       .when(p.dir && !p.on, el => el.child(this.item("fm-folder", mac ? "Open in Finder" : "Open folder", t, async () => { await exec(mac ? "open" : "xdg-open", [p.path]); })))
       .when(!p.on && !p.dir, el => el.child(this.item("fm-reveal", "Reveal in Finder", t, async () => { await exec("open", ["-R", p.path]); })))
