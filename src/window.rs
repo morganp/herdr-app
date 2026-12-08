@@ -7410,6 +7410,12 @@ mod tests {
         std::fs::write(folder.join("main.js"), main_js).unwrap();
         std::fs::create_dir_all(home.join("layouts")).unwrap();
         std::fs::write(home.join("layouts/test.json"), layout.to_string()).unwrap();
+        // The shipped Files mod handles file links, so a personal layout enrolls it once and is saved
+        // (`shipped_files_links_enroll_in_a_personal_layout`). Here that has already happened, and the
+        // test layout stays as written.
+        if !std::env::var("HERDR_TEST_WINDOW").is_ok_and(|name| name == "shipped_files_links_enroll") {
+            std::fs::write(home.join("seen.json"), r#"["links:files"]"#).unwrap();
+        }
         cx.update(crate::mods::init);
         let requests = crate::mods::install_policy();
         crate::mods::set_shared("layout".into(), json!("test"));
@@ -9976,6 +9982,27 @@ export default class Fixture extends View {
             assert!(this.link_tasks.is_empty());
             assert!(this.link_errors["viewer"].contains("did not answer within 30 seconds"));
         });
+    }
+
+    #[test]
+    fn shipped_files_links_enroll_in_a_personal_layout() {
+        in_own_process("shipped_files_links_enroll");
+    }
+
+    #[gpui::test]
+    fn shipped_files_links_enroll(cx: &mut gpui::TestAppContext) {
+        if !running_alone("shipped_files_links_enroll") {
+            return;
+        }
+        let layout = serde_json::json!({ "id": "root", "type": "row", "children": [] });
+        let (view, cx) = open_window(cx, "unused", "", layout);
+        view.update_in(cx, |this, window, cx| {
+            this.sync_folders(window, cx);
+            assert_eq!(this.chrome.link_handlers, ["files"]);
+            assert!(this.seen.contains("links:files"));
+        });
+        let saved: super::Node = serde_json::from_str(&std::fs::read_to_string(super::layout_path("test")).unwrap()).unwrap();
+        assert_eq!(saved.link_handlers, ["files"]);
     }
 
     #[test]
