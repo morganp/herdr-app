@@ -27,8 +27,10 @@ async function panel(statuses: Record<string, Answer<{ files: string[] }>[]> = {
   let now = 1;
   const sleepers: { at: number, wake: () => void }[] = [];
   const watches = new Set<(paths: string[]) => void>();
-  const define = (source: string) => new Function("View", "InputState", "spaces", "panes", "focused", "exec", "readTextFile", "watchFolder", "window", "globalThis", "Date",
+  const define = (source: string) => new Function("ScrollHandle", "isBinaryName", "openNative", "View", "InputState", "spaces", "panes", "focused", "exec", "readTextFile", "watchFolder", "window", "globalThis", "Date",
     source.replace(/^import .*;\n/gm, "").replace("export default class", "return class"))(
+    // Files only: its keyboard browsing scrolls the list, and binary files open in a native app (none here).
+    { new: () => ({ scroll_to_item() {} }) }, () => false, () => {},
     class {},
     { new: () => ({ on() {}, value: () => "", set_value() {} }) },
     () => [{ active: true, folder: at.cwd, machine: null }], () => [], () => null,

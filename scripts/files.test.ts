@@ -18,8 +18,9 @@ const directory = loadDirectory(
 
 test("Files previews guest files under / without constructing a UNC path", async () => {
   const reads: string[] = [];
-  const Files = new Function("View", "readTextFile", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
-    class {}, async (path: string) => { reads.push(path); return null; },
+  const Files = new Function("View", "readTextFile", "isBinaryName", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    // hosts is text: only names with a binary extension go to a native app.
+    class {}, async (path: string) => { reads.push(path); return null; }, () => false,
   );
   const files = new Files();
   files.root = "/";
