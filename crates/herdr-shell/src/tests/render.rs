@@ -5791,7 +5791,8 @@ export default class Code extends View {
         })
     });
     context.update(|window, cx| window.draw(cx).clear(cx));
-    context.simulate_keystrokes("ctrl-c");
+    // Copy is Cmd+C on a Mac, Ctrl+C elsewhere.
+    context.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" });
     context.update(|_, cx| {
         assert_eq!(
             cx.read_from_clipboard()
