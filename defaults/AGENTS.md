@@ -860,8 +860,9 @@ The main ones:
   `browser.type {text?, selector?, clear?, submit?, pane?}` types into the field or editor
   matching `selector`, or the one focused on the page (click it first), at the cursor
   (`clear: true` replaces its contents, `submit: true` presses Enter after) and returns
-  `{pane, url, title, element, typed}`. Both also answer only through `herdr-app do`, act on
-  the top page only (not inside frames), and do not wait for what the click starts: read
+  `{pane, url, title, element, typed}`. Both also answer only through `herdr-app do`, search
+  the page, its open shadow roots and same-origin frames (not cross-origin frames: the error names
+  them; `browser.text` reads the same places), and do not wait for what the click starts: read
   the page again (`browser.text`, `panes()[i].browser.loading`) to see the result. `browser.navigate`
   adds https:// to a bare address; a person's click or key without `url` is asked
   for one, starting at the current address. The pane's live page state is

@@ -179,8 +179,9 @@ Without `--pane` they act on the focused pane, which must be a browser pane.
 The page keeps its address across restarts, not its history. `herdr-app shot`
 shows a hole where the page is: use `browser.screenshot` to see the page itself. Both
 read what the pane shows, so the window must be drawn (an occluded or minimised window
-answers "has no web view"). `browser.click` and `browser.type` act on the top page (not
-inside frames) and return at once: read the page again to see what the click did.
+answers "has no web view"). `browser.click` and `browser.type` search the page, its open
+shadow roots and its same-origin frames (where cookie banners and sign-in forms often sit; a
+cross-origin frame cannot be reached, and the error says so) and return at once: read the page again to see what the click did.
 Find what to click with `browser.text` (the words a button shows) or a CSS selector.
 Herdr's key bindings fire before the page;
 typing and editing keys go to the page. Cmd+L asks for an address (`mod:browser`

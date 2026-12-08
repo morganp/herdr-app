@@ -222,7 +222,10 @@ impl BrowserView {
     /// on the main thread once the page has answered. `done` gets an error when the
     /// page has no text (a PDF, a blank page) or the script failed.
     pub fn read_text(&self, done: impl FnOnce(Result<String, String>) + 'static) {
-        self.eval("document.body ? document.body.innerText : ''", "the page has no text", "the page refused to give its text", done);
+        // The page's own text first, then what sits in open shadow roots and same-origin frames
+        // (cookie banners, sign-in forms), each on its own line.
+        const SCRIPT: &str = "(function(){const out=[document.body?document.body.innerText:''];const walk=(root)=>{for(const el of root.querySelectorAll('*')){if(el.shadowRoot){for(const c of el.shadowRoot.children){if(c.innerText)out.push(c.innerText)}walk(el.shadowRoot)}if(el.tagName==='IFRAME'||el.tagName==='FRAME'){try{const d=el.contentDocument;if(d&&d.body){if(d.body.innerText)out.push(d.body.innerText);walk(d)}}catch(e){}}}};walk(document);return out.filter(Boolean).join('\\n')})()";
+        self.eval(SCRIPT, "the page has no text", "the page refused to give its text", done);
     }
 
     /// `browser.click` and `browser.type`: runs `browser_act.js` in the page with `args`
