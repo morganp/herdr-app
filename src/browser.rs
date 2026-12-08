@@ -222,28 +222,49 @@ impl BrowserView {
     /// on the main thread once the page has answered. `done` gets an error when the
     /// page has no text (a PDF, a blank page) or the script failed.
     pub fn read_text(&self, done: impl FnOnce(Result<String, String>) + 'static) {
+        self.eval("document.body ? document.body.innerText : ''", "the page has no text", "the page refused to give its text", done);
+    }
+
+    /// `browser.click` and `browser.type`: runs `browser_act.js` in the page with `args`
+    /// (`act` is "click" or "type") and hands `done` what it did, or why it could not.
+    pub fn act(&self, args: &Value, done: impl FnOnce(Result<Value, String>) + 'static) {
+        let script = format!("({})({args})", include_str!("browser_act.js"));
+        self.eval(&script, "the page did not answer", "the page refused the script", move |answer| {
+            done(answer.and_then(|json| {
+                let mut value: Value = serde_json::from_str(&json).map_err(|e| format!("the page gave a bad answer: {e}"))?;
+                match value.get_mut("error").map(Value::take) {
+                    Some(Value::String(error)) => Err(error),
+                    _ => Ok(value),
+                }
+            }));
+        });
+    }
+
+    /// Runs `script` in the page and hands its string result to `done` on the main thread.
+    /// `empty` is the error for a result that is not a string, `refused` the prefix when the script failed.
+    fn eval(&self, script: &str, empty: &'static str, refused: &'static str, done: impl FnOnce(Result<String, String>) + 'static) {
         let done = RefCell::new(Some(done));
         let handler = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
             let Some(done) = done.borrow_mut().take() else { return };
             // SAFETY: WebKit passes either null or live objects for the length of this call.
             let result = unsafe {
                 if let Some(error) = error.as_ref() {
-                    Err(format!("the page refused to give its text: {}", error.localizedDescription()))
+                    Err(format!("{refused}: {}", error.localizedDescription()))
                 } else if let Some(value) = value.as_ref() {
                     let is_string: bool = msg_send![value, isKindOfClass: objc2::class!(NSString)];
                     if is_string {
                         let text: &NSString = &*(value as *const AnyObject).cast::<NSString>();
                         Ok(text.to_string())
                     } else {
-                        Err("the page has no text".to_owned())
+                        Err(empty.to_owned())
                     }
                 } else {
-                    Err("the page has no text".to_owned())
+                    Err(empty.to_owned())
                 }
             };
             done(result);
         });
-        let script = NSString::from_str("document.body ? document.body.innerText : ''");
+        let script = NSString::from_str(script);
         // SAFETY: the web view is live, this is the main thread, and the block is copied by WebKit.
         unsafe { self.web.evaluateJavaScript_completionHandler(&script, Some(&handler)) };
     }

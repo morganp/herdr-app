@@ -166,6 +166,9 @@ herdr-app do browser.navigate --url example.com --pane p12
 herdr-app do browser.back --pane p12   # also forward, reload, stop
 herdr-app do browser.text --pane p12 --max 20000   # the page's visible text: url, title, text, truncated
 herdr-app do browser.screenshot --pane p12 --path /tmp/page.png   # a PNG of the page; look at it
+herdr-app do browser.click --pane p12 --text "Sign in"   # the element showing this text; or --selector 'form button'
+herdr-app do browser.type --pane p12 --selector 'input[name=q]' --text "herdr" --submit true   # --clear true replaces
+herdr-app do browser.type --pane p12 --text "more"   # no selector: the field focused on the page (click it first)
 ```
 
 Without `--pane` they act on the focused pane, which must be a browser pane.
@@ -175,7 +178,10 @@ Without `--pane` they act on the focused pane, which must be a browser pane.
 The page keeps its address across restarts, not its history. `herdr-app shot`
 shows a hole where the page is: use `browser.screenshot` to see the page itself. Both
 read what the pane shows, so the window must be drawn (an occluded or minimised window
-answers "has no web view"). Herdr's key bindings fire before the page;
+answers "has no web view"). `browser.click` and `browser.type` act on the top page (not
+inside frames) and return at once: read the page again to see what the click did.
+Find what to click with `browser.text` (the words a button shows) or a CSS selector.
+Herdr's key bindings fire before the page;
 typing and editing keys go to the page. Cmd+L asks for an address (`mod:browser`
 in `keys.json`).
 

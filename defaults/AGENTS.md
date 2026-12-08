@@ -853,7 +853,16 @@ The main ones:
   characters, default 100000) and `browser.screenshot {pane?, path?}` saves a PNG of the page
   (default path in the temp folder) and returns `{pane, url, title, path, width, height}`;
   both answer only through `herdr-app do` (not from a mod's `run`), need the window drawn,
-  and are how an agent reads and sees a page (`herdr-app shot` shows a hole there). `browser.navigate`
+  and are how an agent reads and sees a page (`herdr-app shot` shows a hole there).
+  `browser.click {text?, selector?, pane?}` clicks the button, link or other element showing
+  `text` (as `browser.text` reads it; exact match first, then partial; the first of several)
+  or matching the CSS `selector`, and returns `{pane, url, title, element, matches}`;
+  `browser.type {text?, selector?, clear?, submit?, pane?}` types into the field or editor
+  matching `selector`, or the one focused on the page (click it first), at the cursor
+  (`clear: true` replaces its contents, `submit: true` presses Enter after) and returns
+  `{pane, url, title, element, typed}`. Both also answer only through `herdr-app do`, act on
+  the top page only (not inside frames), and do not wait for what the click starts: read
+  the page again (`browser.text`, `panes()[i].browser.loading`) to see the result. `browser.navigate`
   adds https:// to a bare address; a person's click or key without `url` is asked
   for one, starting at the current address. The pane's live page state is
   `panes()[i].browser`: `{url, title, loading, can_go_back, can_go_forward, progress}`

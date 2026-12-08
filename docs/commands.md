@@ -203,6 +203,28 @@ Save a picture of what a browser pane's page shows (default: the focused pane) a
 | `pane` | no |
 | `path` | no |
 
+## `browser.click`
+
+Click something on a browser pane's page (default: the focused pane): the button, link or other element showing `text` (as `browser.text` reads it; an exact match wins over a partial one, the first on the page wins among several), or the first element matching the CSS `selector`. Give one of the two. It is scrolled into view first. Returns the `element` clicked and how many `matches` there were. Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `text` | no |
+| `selector` | no |
+| `pane` | no |
+
+## `browser.type`
+
+Type `text` into a field or editor on a browser pane's page (default: the focused pane): the one matching the CSS `selector`, or without it the one that has the focus on the page (after `browser.click` on it). The text goes in at the cursor; `clear: true` replaces what the field holds (alone, it empties the field), `submit: true` presses Enter afterwards. Returns the `element` typed into. Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `text` | no |
+| `selector` | no |
+| `clear` | no |
+| `submit` | no |
+| `pane` | no |
+
 ## `remote.mount`
 
 Make a machine's files reachable as local paths for native apps (`hc machine ls`), mounting them privately on first use: no Finder or /Volumes entry, no copies; only the bytes an app touches cross the network. Returns the private root path. Calling it again returns the same path. Needs a build with the remote-files feature (macOS).
