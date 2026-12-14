@@ -863,7 +863,7 @@ impl AppWindow {
                             continue;
                         }
                         // Reading or driving a page waits on WebKit: answered from here, so the window keeps painting.
-                        if let Some(name) = cmd.get("do").and_then(Value::as_str).filter(|n| matches!(*n, "browser.text" | "browser.screenshot" | "browser.click" | "browser.type")) {
+                        if let Some(name) = cmd.get("do").and_then(Value::as_str).filter(|n| matches!(*n, "browser.text" | "browser.screenshot" | "browser.click" | "browser.type" | "browser.inspect")) {
                             let (name, args) = (name.to_owned(), cmd.get("args").cloned().unwrap_or(Value::Null));
                             let (tx, rx) = async_channel::bounded(1);
                             let started = this.update_in(cx, |this, _, cx| this.browser_capture(&name, &args, tx, cx));
@@ -3309,8 +3309,8 @@ impl AppWindow {
         Ok(json!({ "pane": pane }))
     }
 
-    /// `browser.text`, `browser.screenshot`, `browser.click` and `browser.type`: ask a browser
-    /// pane's web view for its text or a picture of it, or to click or type in its page. WebKit answers later, so the reply goes to `reply` and not to `self.reply`.
+    /// `browser.text`, `browser.screenshot`, `browser.click`, `browser.type` and `browser.inspect`: ask a
+    /// browser pane's web view for its text, a picture of it or its controls, or to click or type in its page. WebKit answers later, so the reply goes to `reply` and not to `self.reply`.
     fn browser_capture(&mut self, name: &str, a: &Value, reply: async_channel::Sender<Value>, cx: &mut Context<Self>) -> Result<(), String> {
         if !cfg!(all(feature = "browser", target_os = "macos")) {
             return Err("browser not available in this build".into());
@@ -3320,7 +3320,7 @@ impl AppWindow {
         if !is_browser {
             return Err(format!("{name}: pane {pane:?} is not a browser pane"));
         }
-        let act = if matches!(name, "browser.click" | "browser.type") { Some(crate::commands::browser_act_args(name, a)?) } else { None };
+        let act = if matches!(name, "browser.click" | "browser.type" | "browser.inspect") { Some(crate::commands::browser_act_args(name, a)?) } else { None };
         #[cfg(all(feature = "browser", target_os = "macos"))]
         {
             let Some(Some(view)) = self.browsers.get(&pane) else { return Err(format!("{name}: pane {pane:?} has no web view")) };
@@ -4074,7 +4074,7 @@ impl AppWindow {
                 let r = self.browser_command(name, a, cx);
                 self.answer(r);
             }
-            "browser.text" | "browser.screenshot" | "browser.click" | "browser.type" => {
+            "browser.text" | "browser.screenshot" | "browser.click" | "browser.type" | "browser.inspect" => {
                 // The answer waits on the page: only `herdr-app do` (the control socket) gets it.
                 self.fail(format!("{name} answers through `herdr-app do {name}`"));
             }
@@ -6409,7 +6409,7 @@ fn needs_model_pane(name: &str, args: &Value) -> bool {
         "pane.split" | "pane.close" | "pane.zoom" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" => true,
         "browser.open" => AppWindow::arg(args, "place") != Some("tab") && AppWindow::arg(args, "pane").is_none() && AppWindow::arg(args, "terminal").is_none(),
-        "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.navigate" | "browser.text" | "browser.screenshot" | "browser.click" | "browser.type" => AppWindow::arg(args, "pane").is_none(),
+        "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.navigate" | "browser.text" | "browser.screenshot" | "browser.click" | "browser.type" | "browser.inspect" => AppWindow::arg(args, "pane").is_none(),
         "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
         _ => false,
     }

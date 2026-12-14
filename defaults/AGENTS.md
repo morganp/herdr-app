@@ -860,7 +860,12 @@ The main ones:
   `browser.type {text?, selector?, clear?, submit?, pane?}` types into the field or editor
   matching `selector`, or the one focused on the page (click it first), at the cursor
   (`clear: true` replaces its contents, `submit: true` presses Enter after) and returns
-  `{pane, url, title, element, typed}`. Both also answer only through `herdr-app do`, search
+  `{pane, url, title, element, typed}`. `browser.inspect {pane?, max?}` lists the visible
+  controls (buttons, links, fields, editors) as `{pane, url, title, elements, count, truncated,
+  scopes, blocked_frames}`; each element has `label`, `tag`, `type?`, `role?`, `disabled`,
+  `editable` and `selector?` (only when it matches that one element everywhere click and type
+  search, so pass it to them as is); it reads no field values (passwords included) and changes
+  nothing; `max` defaults to 200. All three also answer only through `herdr-app do`, search
   the page, its open shadow roots and same-origin frames (not cross-origin frames: the error names
   them; `browser.text` reads the same places), and do not wait for what the click starts: read
   the page again (`browser.text`, `panes()[i].browser.loading`) to see the result. `browser.navigate`

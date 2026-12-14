@@ -228,8 +228,8 @@ impl BrowserView {
         self.eval(SCRIPT, "the page has no text", "the page refused to give its text", done);
     }
 
-    /// `browser.click` and `browser.type`: runs `browser_act.js` in the page with `args`
-    /// (`act` is "click" or "type") and hands `done` what it did, or why it could not.
+    /// `browser.click`, `browser.type` and `browser.inspect`: runs `browser_act.js` in the page with `args`
+    /// (`act` is "click", "type" or "inspect") and hands `done` what it did, or why it could not.
     pub fn act(&self, args: &Value, done: impl FnOnce(Result<Value, String>) + 'static) {
         let script = format!("({})({args})", include_str!("browser_act.js"));
         self.eval(&script, "the page did not answer", "the page refused the script", move |answer| {

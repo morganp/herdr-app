@@ -173,6 +173,7 @@ herdr-app do browser.navigate --url example.com --pane p12
 herdr-app do browser.back --pane p12   # also forward, reload, stop
 herdr-app do browser.text --pane p12 --max 20000   # the page's visible text: url, title, text, truncated
 herdr-app do browser.screenshot --pane p12 --path /tmp/page.png   # a PNG of the page; look at it
+herdr-app do browser.inspect --pane p12   # buttons, links, fields: label, tag, type, role, disabled, editable, selector
 herdr-app do browser.click --pane p12 --text "Sign in"   # the element showing this text; or --selector 'form button'
 herdr-app do browser.type --pane p12 --selector 'input[name=q]' --text "herdr" --submit true   # --clear true replaces
 herdr-app do browser.type --pane p12 --text "more"   # no selector: the field focused on the page (click it first)
@@ -188,7 +189,11 @@ read what the pane shows, so the window must be drawn (an occluded or minimised 
 answers "has no web view"). `browser.click` and `browser.type` search the page, its open
 shadow roots and its same-origin frames (where cookie banners and sign-in forms often sit; a
 cross-origin frame cannot be reached, and the error says so) and return at once: read the page again to see what the click did.
-Find what to click with `browser.text` (the words a button shows) or a CSS selector.
+Find what to click with `browser.inspect` (each control's label, state and, when it is
+unique across the page, shadow roots and frames, a `selector` to hand to `browser.click` or
+`browser.type`), `browser.text` (the words a button shows) or a CSS selector of your own.
+`browser.inspect` changes nothing on the page and never reads field values; it reports
+`count`, `truncated` (past `--max`, default 200) and `blocked_frames` (cross-origin).
 Herdr's key bindings fire before the page;
 typing and editing keys go to the page. Cmd+L asks for an address (`mod:browser`
 in `keys.json`).

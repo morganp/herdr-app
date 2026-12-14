@@ -52,6 +52,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("browser.screenshot", &[opt("pane"), opt("path")], "Save a picture of what a browser pane's page shows (default: the focused pane) as a PNG at `path` (default: a file in the temp folder) and return `path`, `width` and `height`, so an agent can look at it. Needs a build with the browser feature (macOS)."),
     cmd("browser.click", &[opt("text"), opt("selector"), opt("pane")], "Click something on a browser pane's page (default: the focused pane): the button, link or other element showing `text` (as `browser.text` reads it; an exact match wins over a partial one, the first on the page wins among several), or the first element matching the CSS `selector`. Give one of the two. It is scrolled into view first. Returns the `element` clicked and how many `matches` there were. Needs a build with the browser feature (macOS)."),
     cmd("browser.type", &[opt("text"), opt("selector"), opt("clear"), opt("submit"), opt("pane")], "Type `text` into a field or editor on a browser pane's page (default: the focused pane): the one matching the CSS `selector`, or without it the one that has the focus on the page (after `browser.click` on it). The text goes in at the cursor; `clear: true` replaces what the field holds (alone, it empties the field), `submit: true` presses Enter afterwards. Returns the `element` typed into. Needs a build with the browser feature (macOS)."),
+    cmd("browser.inspect", &[opt("pane"), opt("max")], "List what can be clicked or typed into on a browser pane's page (default: the focused pane): visible buttons, links, fields and other controls in the page, its open shadow roots and same-origin frames. Each element has a `label`, `tag`, `type` and `role` where known, `disabled` and `editable`, and a CSS `selector` when that selector picks out only this element for `browser.click` and `browser.type` (left out when it would be ambiguous). Field values are never read. `max` caps the elements (default 200, `truncated` and `count` say if it cut); `blocked_frames` names cross-origin frames it could not read. Changes nothing on the page. Needs a build with the browser feature (macOS)."),
     cmd("remote.mount", &[req("machine")], "Make a machine's files reachable as local paths for native apps (`hc machine ls`), mounting them privately on first use: no Finder or /Volumes entry, no copies; only the bytes an app touches cross the network. Returns the private root path. Calling it again returns the same path. Needs a build with the remote-files feature (macOS)."),
     cmd("remote.path", &[req("machine"), req("path")], "The local path of a file on a machine (an absolute path there), mounting the machine first when needed. Hand it to a native app. Needs a build with the remote-files feature (macOS)."),
     cmd("remote.status", &[], "State of every machine's remote files: disconnected, connecting, connected or failed (with the last error), whether it is mounted, its private path, and the bytes moved. A mounted machine also has `health` (ok, degraded, recovering or failed) with `health_detail`: the reason, the last probe's time, result and latency, the last recovery action and its result, and the recovery count; a wedged mount is probed and recovered by itself. Machines never used are idle. Needs a build with the remote-files feature (macOS)."),
@@ -177,9 +178,16 @@ pub fn missing(c: &Command, args: &Value) -> Option<&'static str> {
     })
 }
 
-/// The arguments `browser.click` and `browser.type` hand to the page script (`browser_act.js`),
-/// checked: `{act, text?, selector?, clear?, submit?}`.
+/// The arguments `browser.click`, `browser.type` and `browser.inspect` hand to the page script
+/// (`browser_act.js`), checked: `{act, text?, selector?, clear?, submit?}` or `{act, max}`.
 pub fn browser_act_args(name: &str, a: &Value) -> Result<Value, String> {
+    if name == "browser.inspect" {
+        let max = match a.get("max") {
+            None | Some(Value::Null) => 200,
+            Some(v) => v.as_u64().filter(|m| (1..=2000).contains(m)).ok_or("browser.inspect max is a number of elements from 1 to 2000")?,
+        };
+        return Ok(json!({ "act": "inspect", "max": max }));
+    }
     // `--text 42` arrives as a number: what is typed or looked for is always text.
     let string = |key: &str| match a.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -387,6 +395,14 @@ mod tests {
         assert_eq!(browser_act_args("browser.type", &json!({ "clear": true })), Ok(json!({ "act": "type", "text": "", "selector": null, "clear": true, "submit": false })));
         assert!(browser_act_args("browser.type", &json!({})).is_err());
         assert!(browser_act_args("browser.type", &json!({ "text": "x", "clear": "yes" })).is_err());
+
+        let inspect = find("browser.inspect").unwrap();
+        assert_eq!(inspect.args.iter().map(|a| a.name).collect::<Vec<_>>(), ["pane", "max"]);
+        assert!(inspect.args.iter().all(|a| !a.required));
+        assert_eq!(browser_act_args("browser.inspect", &json!({})), Ok(json!({ "act": "inspect", "max": 200 })));
+        assert_eq!(browser_act_args("browser.inspect", &json!({ "max": 5, "pane": "p1" })), Ok(json!({ "act": "inspect", "max": 5 })));
+        assert!(browser_act_args("browser.inspect", &json!({ "max": 0 })).is_err());
+        assert!(browser_act_args("browser.inspect", &json!({ "max": "lots" })).is_err());
     }
 
     #[test]

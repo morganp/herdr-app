@@ -225,6 +225,15 @@ Type `text` into a field or editor on a browser pane's page (default: the focuse
 | `submit` | no |
 | `pane` | no |
 
+## `browser.inspect`
+
+List what can be clicked or typed into on a browser pane's page (default: the focused pane): visible buttons, links, fields and other controls in the page, its open shadow roots and same-origin frames. Each element has a `label`, `tag`, `type` and `role` where known, `disabled` and `editable`, and a CSS `selector` when that selector picks out only this element for `browser.click` and `browser.type` (left out when it would be ambiguous). Field values are never read. `max` caps the elements (default 200, `truncated` and `count` say if it cut); `blocked_frames` names cross-origin frames it could not read. Changes nothing on the page. Needs a build with the browser feature (macOS).
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `max` | no |
+
 ## `remote.mount`
 
 Make a machine's files reachable as local paths for native apps (`hc machine ls`), mounting them privately on first use: no Finder or /Volumes entry, no copies; only the bytes an app touches cross the network. Returns the private root path. Calling it again returns the same path. Needs a build with the remote-files feature (macOS).

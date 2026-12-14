@@ -1,4 +1,4 @@
-// browser.click and browser.type, run inside the page by `BrowserView::act`.
+// browser.click, browser.type and browser.inspect, run inside the page by `BrowserView::act`.
 // Called as (function)(args) and answers a JSON string: {element, ...} or {error}.
 // Searches the page, its open shadow roots and its same-origin frames (cookie banners and
 // sign-in forms often sit in one). A cross-origin frame cannot be reached from here.
@@ -39,12 +39,37 @@ function (a) {
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
   };
   const label = (el) => clean(el.innerText) || clean(el.value) || clean(el.getAttribute('aria-label')) || clean(el.getAttribute('title')) || clean(el.getAttribute('placeholder'));
+  const textField = (e) => e.tagName === 'TEXTAREA' || (e.tagName === 'INPUT' && !/^(button|submit|reset|checkbox|radio|file|image|range|color|hidden)$/i.test(e.type));
+  const editable = (e) => textField(e) || e.isContentEditable || /^(textbox|searchbox|combobox)$/.test(e.getAttribute('role') || '');
+  const byIds = (e, attr) => clean((e.getAttribute(attr) || '').split(/\s+/).map((id) => {
+    const ref = id && e.getRootNode().getElementById ? e.getRootNode().getElementById(id) : null;
+    return ref ? ref.textContent : '';
+  }).join(' '));
+  const name = (e) => {
+    const own = byIds(e, 'aria-labelledby') || clean(e.getAttribute('aria-label'));
+    if (own) return own;
+    const labels = e.labels ? Array.from(e.labels).map((l) => clean(l.innerText)).filter(Boolean).join(' ') : '';
+    if (labels) return labels;
+    // A field's text is its value: never read it. A button input's value is its caption.
+    if (!editable(e) && e.tagName !== 'SELECT') {
+      const caption = e.tagName === 'INPUT' ? clean(e.value) : clean(e.innerText);
+      if (caption) return caption;
+    }
+    return clean(e.getAttribute('alt')) || clean(e.getAttribute('title')) || clean(e.getAttribute('placeholder')) || clean(e.getAttribute('name'));
+  };
+  const caretToEnd = (el, always) => {
+    try {
+      const end = el.value.length;
+      if (end && (always || (el.selectionStart === 0 && el.selectionEnd === end))) el.setSelectionRange(end, end);
+    } catch (e) {} // number, email and date fields have no selection to move
+  };
   const describe = (el) => {
     const out = { tag: el.tagName.toLowerCase() };
     if (el.id) out.id = el.id;
     const type = el.getAttribute('type');
     if (type) out.type = type;
-    const text = label(el);
+    // What the element is called, never what a field holds (passwords included).
+    const text = name(el);
     if (text) out.text = text.length > 80 ? text.slice(0, 80) + '...' : text;
     return out;
   };
@@ -55,6 +80,92 @@ function (a) {
       return fail('not a CSS selector: ' + JSON.stringify(selector));
     }
   };
+
+  if (a.act === 'inspect') {
+    // Read-only: no focus, scroll, value or event changes. Field values never leave the page.
+    const wanted = 'a[href],button,input:not([type=hidden]),textarea,select,summary,[contenteditable]:not([contenteditable=false]),'
+      + '[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[role=checkbox],[role=radio],[role=switch],[role=textbox],[role=searchbox],[role=combobox],[onclick],[tabindex]:not([tabindex="-1"])';
+    const seen = new Set();
+    const found = all(wanted).filter((e) => {
+      if (seen.has(e)) return false;
+      seen.add(e);
+      // One entry per editor: skip the inner nodes of a rich-text field.
+      if (e.isContentEditable && e.parentElement && e.parentElement.isContentEditable) return false;
+      return visible(e);
+    });
+    const short = (s) => (s.length > 80 ? s.slice(0, 80) + '...' : s);
+    const implicitRole = (e) => {
+      const t = e.tagName, type = (e.getAttribute('type') || '').toLowerCase();
+      if (t === 'A') return 'link';
+      if (t === 'BUTTON' || t === 'SUMMARY') return 'button';
+      if (t === 'TEXTAREA') return 'textbox';
+      if (t === 'SELECT') return e.multiple ? 'listbox' : 'combobox';
+      if (t === 'INPUT') {
+        if (/^(button|submit|reset|image)$/.test(type)) return 'button';
+        if (type === 'checkbox' || type === 'radio') return type;
+        if (type === 'range') return 'slider';
+        if (type === 'search') return 'searchbox';
+        if (textField(e)) return 'textbox';
+      }
+      if (e.isContentEditable) return 'textbox';
+      return null;
+    };
+    // A selector is given only when it picks out this one element across every scope
+    // click and type search, so it can be handed straight back to them.
+    const unique = (sel, e) => { try { const m = all(sel); return m.length === 1 && m[0] === e; } catch (x) { return false; } };
+    const esc = (s) => CSS.escape(s);
+    const quote = (s) => JSON.stringify(s);
+    const selectorOf = (e) => {
+      const tag = e.tagName.toLowerCase();
+      const tries = [];
+      if (e.id) tries.push('#' + esc(e.id));
+      for (const attr of ['data-testid', 'data-test', 'data-qa', 'name', 'aria-label']) {
+        const v = e.getAttribute(attr);
+        if (v) tries.push(tag + '[' + attr + '=' + quote(v) + ']');
+      }
+      const type = e.getAttribute('type');
+      if (type) tries.push(tag + '[type=' + quote(type) + ']');
+      if (tag === 'a' && e.getAttribute('href')) tries.push('a[href=' + quote(e.getAttribute('href')) + ']');
+      for (const sel of tries) if (unique(sel, e)) return sel;
+      // A path of child steps up from the element, as short as stays unique.
+      const steps = [];
+      for (let el = e; el && el.nodeType === 1; el = el.parentElement) {
+        let step = el.tagName.toLowerCase();
+        if (el.id && el !== e) step = '#' + esc(el.id);
+        else if (el.parentElement) {
+          const same = Array.from(el.parentElement.children).filter((c) => c.tagName === el.tagName);
+          if (same.length > 1) step += ':nth-of-type(' + (same.indexOf(el) + 1) + ')';
+        }
+        steps.unshift(step);
+        const sel = steps.join(' > ');
+        if (unique(sel, e)) return sel;
+        if (el.id && el !== e) break;
+      }
+      return null;
+    };
+    const max = a.max || 200;
+    const elements = found.slice(0, max).map((e) => {
+      const out = { label: short(name(e)), tag: e.tagName.toLowerCase() };
+      const type = e.getAttribute('type');
+      if (type) out.type = type.toLowerCase();
+      const role = e.getAttribute('role') || implicitRole(e);
+      if (role) out.role = role;
+      out.disabled = !!(e.matches(':disabled') || e.getAttribute('aria-disabled') === 'true');
+      out.editable = editable(e) && !out.disabled && !e.readOnly && e.getAttribute('aria-readonly') !== 'true';
+      const sel = selectorOf(e);
+      if (sel) out.selector = sel;
+      if (e.ownerDocument !== document) out.frame = true;
+      else if (e.getRootNode() !== document) out.shadow = true;
+      return out;
+    });
+    return JSON.stringify({
+      elements,
+      count: found.length,
+      truncated: found.length > elements.length,
+      scopes: scopes.length,
+      blocked_frames: blocked.slice(0, 20),
+    });
+  }
 
   if (a.act === 'click') {
     let el, matches = 1;
@@ -86,7 +197,10 @@ function (a) {
     const press = { ...at, buttons: 1, detail: 1 };
     el.dispatchEvent(new PointerEvent('pointerdown', { ...press, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
     const down = el.dispatchEvent(new MouseEvent('mousedown', press));
-    if (down && typeof el.focus === 'function') el.focus({ preventScroll: true });
+    if (down && typeof el.focus === 'function') {
+      el.focus({ preventScroll: true });
+      if (textField(el)) caretToEnd(el, true); // a person's click would not select it all
+    }
     el.dispatchEvent(new PointerEvent('pointerup', { ...at, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
     el.dispatchEvent(new MouseEvent('mouseup', { ...at, detail: 1 }));
     el.click();
@@ -110,7 +224,12 @@ function (a) {
   }
   if (el.disabled || el.readOnly) return fail('that field is read-only');
   const doc = el.ownerDocument; // a framed field is edited through its own document
+  const wasFocused = deepActive() === el;
   el.focus();
+  // A script's focus puts the cursor at the start of a field or selects all of it (WebKit),
+  // and inserted text would land there: without clear, a field this call focused gets its
+  // cursor at the end, and so does one whose whole text is selected.
+  if (!a.clear && kind === 'value') caretToEnd(el, !wasFocused);
   if (a.clear) {
     if (kind === 'value') el.select();
     else (doc.defaultView || window).getSelection().selectAllChildren(el);
