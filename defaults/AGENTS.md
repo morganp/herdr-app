@@ -868,7 +868,9 @@ The main ones:
   nothing; `max` defaults to 200. All three also answer only through `herdr-app do`, search
   the page, its open shadow roots and same-origin frames (not cross-origin frames: the error names
   them; `browser.text` reads the same places), and do not wait for what the click starts: read
-  the page again (`browser.text`, `panes()[i].browser.loading`) to see the result. `browser.navigate`
+  the page again (`browser.text`, `panes()[i].browser.loading`) to see the result. Agents on an
+  ssh machine use all of these through `agent_relay` (settings.json, below): after the person
+  agrees, add the machine's name and check `herdr-app status` for `agent_relay.<name>.state` `up`. `browser.navigate`
   adds https:// to a bare address; a person's click or key without `url` is asked
   for one, starting at the current address. The pane's live page state is
   `panes()[i].browser`: `{url, title, loading, can_go_back, can_go_forward, progress}`
@@ -998,7 +1000,7 @@ From a shell:
 herdr-app do tab.new --name "fix login" --argv '["claude"]' --task "look at the login bug"
 herdr-app do pane.split:right
 herdr-app ls          # spaces, their tabs and terminals (sub-agents under their parent)
-herdr-app status      # what's on screen: layout, focus, overlays, zoom, errors from files and mods
+herdr-app status      # what's on screen: layout, focus, overlays, zoom, errors from files and mods, agent_relay
 herdr-app commands    # every command and its arguments
 ```
 
@@ -1147,8 +1149,13 @@ What's about the user, never a look:
   `herdr-app --skill` and `herdr-app do ...` as here: their `$HC_TERMINAL_ID`
   maps to the machine's terminals, and screenshots are copied to the path they
   give there. Anyone using that account there can drive the window, including
-  pages in browser panes; leave out machines others share. Problems are logged
-  in `relay/<machine>.log` beside this file.
+  pages in browser panes; leave out machines others share, and ask the person
+  before adding one. `herdr-app status` has `agent_relay`: per name,
+  `{state, machine?, error?, retry_in_s?}` with state `up`, `connecting`,
+  `waiting` (the machine is unknown, disconnected or `--via`: `error` says
+  which) or `failed` (`error`, e.g. python3 missing there; it retries), and
+  a failure is also in `errors`. ssh's own messages are in
+  `relay/<machine>.log` beside this file.
 - `telemetry`: `false` stops anonymous usage data and deletes what wasn't
   sent (on when absent; Settings → Privacy shows each report word for
   word, and `telemetry()` in mods). Once a day the app sends counts:

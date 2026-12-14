@@ -10,7 +10,7 @@ Your terminal address is `$HC_TERMINAL_ID`; it is not a pane ID.
 
 ```sh
 herdr-app ls          # spaces > tabs > terminals, including pane IDs
-herdr-app status      # current layout, focus, overlays, zoom and file/mod errors
+herdr-app status      # current layout, focus, overlays, zoom and file/mod errors; agent_relay state
 herdr-app commands    # available commands, arguments and descriptions
 ```
 
@@ -74,7 +74,8 @@ focused terminal's folder. If an inherited local folder was deleted, new spaces,
 tabs and splits retry in that machine's home. An explicit invalid folder
 still fails.
 Agents on a machine in settings.json's `agent_relay` (ssh machines) get a
-`herdr-app` there that drives this window (`herdr-app --skill` there says so).
+`herdr-app` there that drives this window (`herdr-app --skill` there says so);
+see "Agents on other machines" under web pages.
 `hc machine ls` lists machines. Use `hc run --on vps ...`, `hc exec --on vps ...`
 and `hc file ... --on vps ...` for remote work, not your local file tools.
 
@@ -196,6 +197,14 @@ unique across the page, shadow roots and frames, a `selector` to hand to `browse
 `browser.type`), `browser.text` (the words a button shows) or a CSS selector of your own.
 `browser.inspect` changes nothing on the page and never reads field values; it reports
 `count`, `truncated` (past `--max`, default 200) and `blocked_frames` (cross-origin).
+Agents on other machines: an agent on an ssh machine (`hc machine ls`) has no
+`herdr-app` until that machine is in `agent_relay` in settings.json here (ask the
+person first: anything on that account can then drive this window, including
+signed-in pages). Add its name, e.g. `"agent_relay": ["vps"]`; within seconds
+`herdr-app status` shows `agent_relay.vps.state` as `up` (or `connecting`,
+`waiting` with why, `failed` with the error; needs python3 there). Then on that
+machine `herdr-app --skill` and every command here work, `browser.open` opens beside
+the terminal that asked, and `browser.screenshot --path` writes the picture there.
 Herdr's key bindings fire before the page;
 typing and editing keys go to the page. Cmd+L asks for an address (`mod:browser`
 in `keys.json`).

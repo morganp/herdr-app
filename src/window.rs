@@ -4980,7 +4980,10 @@ impl AppWindow {
                 .chain(self.link_errors.iter().map(|(id, err)| format!("mod {id}: link.js: {err}")))
                 .chain(self.documents.iter().filter_map(|(m, s)| s.error.as_ref().map(|e| format!("layout {}: {e}", if m.is_empty() { "local" } else { m }))))
                 .collect();
-            return json!({
+            let relay = crate::agent_relay::status();
+            let mut errors = errors;
+            errors.extend(relay.as_object().into_iter().flatten().filter(|(_, r)| r["state"] == "failed").map(|(m, r)| format!("agent relay {m}: {}", r["error"].as_str().unwrap_or("failed"))));
+            let mut status = json!({
                 "zoom": round(settings::zoom()),
                 "font_size": round(settings::font_size()),
                 "ui_font_size": round(settings::ui_font_size()),
@@ -4996,6 +4999,10 @@ impl AppWindow {
                 }).collect::<Vec<_>>(),
                 "errors": errors,
             });
+            if relay.as_object().is_some_and(|r| !r.is_empty()) {
+                status["agent_relay"] = relay;
+            }
+            return status;
         }
         json!({ "error": "expected { do }, { ls }, { commands } or { status }" })
     }

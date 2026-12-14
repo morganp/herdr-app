@@ -20,7 +20,14 @@ pub fn start() {}
 pub fn quit() {}
 
 #[cfg(unix)]
-pub use real::{quit, start};
+pub use real::{quit, start, status};
+
+/// Each `agent_relay` machine's relay, for `herdr-app status`: empty when the setting is.
+#[cfg(not(unix))]
+pub fn status() -> serde_json::Value {
+    let wanted = crate::settings::agent_relay_setting();
+    serde_json::Value::Object(wanted.into_iter().map(|m| (m, serde_json::json!({ "state": "unsupported", "error": "the agent relay needs macOS or Linux" }))).collect())
+}
 
 /// A machine as `hc machine ls --json` lists it, when it can carry a relay.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +49,16 @@ pub fn relayed(listing: &serde_json::Value, wanted: &[String]) -> Vec<Machine> {
             wanted.iter().any(|w| *w == machine.name || *w == machine.id).then_some(machine)
         })
         .collect()
+}
+
+/// Why `wanted` (a name or id in `agent_relay`) has no relay, from `hc machine ls --json`.
+pub fn not_relayed(listing: &serde_json::Value, wanted: &str) -> String {
+    let found = listing["machines"].as_array().into_iter().flatten().find(|m| m["name"] == wanted || m["id"] == wanted);
+    match found {
+        None => format!("no machine called {wanted} (see hc machine ls)"),
+        Some(m) if m["via"] == true => "not an ssh machine (added with --via): it cannot carry a relay".to_owned(),
+        Some(m) => format!("the machine is {}", m["state"].as_str().unwrap_or("not connected")),
+    }
 }
 
 /// A picture the window saves here that belongs at `remote` on the machine.
@@ -116,6 +133,8 @@ mod real {
         ssh: Option<Child>,
         retry_at: Instant,
         backoff: Duration,
+        /// Why the last attempt failed or the last ssh ended.
+        error: Option<String>,
     }
 
     struct Listener {
@@ -137,6 +156,27 @@ mod real {
     }
 
     static QUITTING: AtomicBool = AtomicBool::new(false);
+
+    /// What `status()` reports: written by the relay thread, read by the window, kept
+    /// apart from the relays so a slow connect never holds the window up.
+    fn states() -> &'static Mutex<serde_json::Map<String, Value>> {
+        static STATES: OnceLock<Mutex<serde_json::Map<String, Value>>> = OnceLock::new();
+        STATES.get_or_init(Default::default)
+    }
+
+    fn set_state(name: &str, state: Value) {
+        states().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_owned(), state);
+    }
+
+    /// Each `agent_relay` machine: `{state: "up" | "connecting" | "failed" | "waiting", error?, machine?}`.
+    pub fn status() -> Value {
+        let wanted = crate::settings::agent_relay_setting();
+        let known = states().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Value::Object(wanted.into_iter().map(|w| {
+            let state = known.get(&w).cloned().unwrap_or_else(|| json!({ "state": "connecting" }));
+            (w, state)
+        }).collect())
+    }
 
     fn dir() -> PathBuf {
         crate::mods::app_dir().join("relay")
@@ -172,13 +212,18 @@ mod real {
         let wanted = crate::settings::agent_relay_setting();
         let mut all = relays().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if wanted.is_empty() && all.is_empty() {
+            states().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
             return;
         }
-        let machines = if wanted.is_empty() { Vec::new() } else { list_machines().map(|l| relayed(&l, &wanted)).unwrap_or_else(|e| {
-            tracing::warn!("agent relay: {e}");
-            // Unknown: keep what runs, start nothing.
-            all.values().map(|r| r.machine.clone()).collect()
-        }) };
+        let listing = if wanted.is_empty() { Ok(json!({ "machines": [] })) } else { list_machines() };
+        let machines = match &listing {
+            Ok(listing) => relayed(listing, &wanted),
+            Err(e) => {
+                tracing::warn!("agent relay: {e}");
+                // Unknown: keep what runs, start nothing.
+                all.values().map(|r| r.machine.clone()).collect()
+            }
+        };
         all.retain(|name, relay| {
             let keep = machines.iter().any(|m| m == &relay.machine);
             if !keep {
@@ -190,9 +235,34 @@ mod real {
             }
             keep
         });
+        // The entries `status()` shows, one per name in the setting.
+        let mut shown = serde_json::Map::new();
+        for w in &wanted {
+            let state = match (machines.iter().find(|m| m.name == *w || m.id == *w), &listing) {
+                (Some(m), _) => json!({ "state": "connecting", "machine": m.name }),
+                (None, Ok(listing)) => json!({ "state": "waiting", "error": not_relayed(listing, w) }),
+                (None, Err(e)) => json!({ "state": "waiting", "error": e }),
+            };
+            shown.insert(w.clone(), state);
+        }
+        *states().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = shown.clone();
         for machine in machines {
-            let relay = all.entry(machine.name.clone()).or_insert_with(|| Relay { machine, listener: None, ssh: None, retry_at: Instant::now(), backoff: POLL });
+            let keys: Vec<String> = wanted.iter().filter(|w| **w == machine.name || **w == machine.id).cloned().collect();
+            let relay = all.entry(machine.name.clone()).or_insert_with(|| Relay { machine, listener: None, ssh: None, retry_at: Instant::now(), backoff: POLL, error: None });
+            if relay.ssh.is_none() && Instant::now() >= relay.retry_at {
+                for k in &keys {
+                    set_state(k, json!({ "state": "connecting", "machine": relay.machine.name }));
+                }
+            }
             keep_up(relay);
+            let state = match (&relay.ssh, &relay.error) {
+                (Some(_), _) => json!({ "state": "up", "machine": relay.machine.name }),
+                (None, Some(e)) => json!({ "state": "failed", "machine": relay.machine.name, "error": e, "retry_in_s": relay.retry_at.saturating_duration_since(Instant::now()).as_secs() }),
+                (None, None) => json!({ "state": "connecting", "machine": relay.machine.name }),
+            };
+            for k in &keys {
+                set_state(k, state.clone());
+            }
         }
     }
 
@@ -216,8 +286,16 @@ mod real {
         if let Some(child) = relay.ssh.as_mut() {
             match child.try_wait() {
                 Ok(None) => return,
-                Ok(Some(status)) => tracing::warn!("agent relay: ssh to {} ended ({status}); see {}", relay.machine.name, log_path(&relay.machine).display()),
-                Err(e) => tracing::warn!("agent relay: ssh to {}: {e}", relay.machine.name),
+                Ok(Some(status)) => {
+                    let why = std::fs::read_to_string(log_path(&relay.machine)).unwrap_or_default();
+                    let why = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_owned();
+                    tracing::warn!("agent relay: ssh to {} ended ({status}): {why}", relay.machine.name);
+                    relay.error = Some(if why.is_empty() { format!("ssh ended ({status})") } else { format!("ssh ended: {why}") });
+                }
+                Err(e) => {
+                    tracing::warn!("agent relay: ssh to {}: {e}", relay.machine.name);
+                    relay.error = Some(format!("ssh: {e}"));
+                }
             }
             relay.ssh = None;
             relay.retry_at = Instant::now() + relay.backoff;
@@ -231,9 +309,11 @@ mod real {
                 tracing::info!("agent relay: {} can drive this window", relay.machine.name);
                 relay.ssh = Some(child);
                 relay.backoff = POLL;
+                relay.error = None;
             }
             Err(e) => {
                 tracing::warn!("agent relay: {}: {e}", relay.machine.name);
+                relay.error = Some(e);
                 relay.retry_at = Instant::now() + relay.backoff;
                 relay.backoff = (relay.backoff * 2).min(MAX_BACKOFF);
             }
@@ -408,6 +488,17 @@ mod tests {
         assert_eq!(names(&["pve", "box", "wsl"]), [("pve".to_owned(), "herdr-remote".to_owned())]);
         assert_eq!(names(&["cc33"]), [("vps".to_owned(), "vps.example".to_owned())]);
         assert!(names(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_machine_without_a_relay_says_why() {
+        let listing = json!({"machines": [
+            {"id": "aa11", "name": "box", "state": "disconnected", "target": "box"},
+            {"id": "bb22", "name": "wsl", "state": "connected", "via": true},
+        ]});
+        assert_eq!(not_relayed(&listing, "box"), "the machine is disconnected");
+        assert_eq!(not_relayed(&listing, "bb22"), "not an ssh machine (added with --via): it cannot carry a relay");
+        assert_eq!(not_relayed(&listing, "nope"), "no machine called nope (see hc machine ls)");
     }
 
     #[test]
