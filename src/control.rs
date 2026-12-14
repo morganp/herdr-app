@@ -30,7 +30,7 @@ fn reply_timeout(cmd: &Value) -> Duration {
     Duration::from_secs(5)
 }
 
-fn socket() -> PathBuf {
+pub(crate) fn socket() -> PathBuf {
     mods::app_dir().join("herdr-app.sock")
 }
 

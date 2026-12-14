@@ -1138,6 +1138,17 @@ What's about the user, never a look:
   pane's right edge (default `true`). It shows only when the pane has
   scrollback — never on the alternate screen (editors, pagers) — and
   drags to move through it.
+- `agent_relay`: machines (names or ids from `hc machine ls`, reached over ssh,
+  not `--via`) whose agents may drive this window, e.g. `["vps"]` (default none;
+  edits apply within seconds). While such a machine is connected, Herdr forwards
+  `~/.herdr-app/app.sock` there to this window over ssh and installs
+  `~/.herdr-app/bin/herdr-app` (needs python3 there), linked as
+  `~/.local/bin/herdr-app` when that name is free. Agents there then run
+  `herdr-app --skill` and `herdr-app do ...` as here: their `$HC_TERMINAL_ID`
+  maps to the machine's terminals, and screenshots are copied to the path they
+  give there. Anyone using that account there can drive the window, including
+  pages in browser panes; leave out machines others share. Problems are logged
+  in `relay/<machine>.log` beside this file.
 - `telemetry`: `false` stops anonymous usage data and deletes what wasn't
   sent (on when absent; Settings → Privacy shows each report word for
   word, and `telemetry()` in mods). Once a day the app sends counts:

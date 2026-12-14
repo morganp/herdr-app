@@ -1,6 +1,7 @@
 // Windows: a window app, but tests inherit Cargo's console for their child processes.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod agent_relay;
 mod alert;
 mod badge;
 #[cfg(all(feature = "browser", target_os = "macos"))]
@@ -203,6 +204,7 @@ fn main() {
         update::after_update(core.clone());
     }
     remote_files::start();
+    agent_relay::start();
     update::start();
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
@@ -241,6 +243,7 @@ fn main() {
                     }
                 }
                 remote_files::quit();
+                agent_relay::quit();
                 mods::finish_shared();
                 telemetry::quit();
                 let _ = update::apply(update::Apply::Automatic);

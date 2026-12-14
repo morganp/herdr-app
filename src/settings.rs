@@ -430,6 +430,10 @@ pub struct Person {
     pub colors: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub layouts: serde_json::Value,
+    /// Machines (names or ids from `hc machine ls`, reached over ssh) whose agents
+    /// may drive this window through a relay (agent_relay.rs).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent_relay: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -512,6 +516,7 @@ impl Default for Person {
             theme: None,
             colors: BTreeMap::new(),
             layouts: serde_json::Value::Null,
+            agent_relay: Vec::new(),
         }
     }
 }
@@ -836,6 +841,12 @@ fn read_updates_setting(path: &std::path::Path) -> Option<UpdateMode> {
         Some(value) => UpdateMode::deserialize(value).ok(),
         None => Some(UpdateMode::Auto),
     }
+}
+
+/// settings.json's `agent_relay`, read on its own so the relay follows edits
+/// without the window and despite a problem elsewhere in the file.
+pub fn agent_relay_setting() -> Vec<String> {
+    raw_setting::<Vec<String>>("agent_relay").unwrap_or_default().into_iter().map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect()
 }
 
 fn raw_setting<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
@@ -1359,7 +1370,7 @@ mod tests {
     /// settings.json key.
     #[test]
     fn the_guide_explains_every_setting() {
-        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, appearance: Appearance::Light, updates: UpdateMode::Off, notifications: NotificationDelivery::System, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), layouts: serde_json::json!({"example":{"compact":true}}), ..Person::default() };
+        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), font_weight: Some(400), font_weight_bold: Some(700), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, copy_on_select: false, appearance: Appearance::Light, updates: UpdateMode::Off, notifications: NotificationDelivery::System, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), layouts: serde_json::json!({"example":{"compact":true}}), agent_relay: vec![String::new()], ..Person::default() };
         let keys: Vec<String> = serde_json::to_value(&all).unwrap().as_object().unwrap().keys().cloned().collect();
         let guide = include_str!("../defaults/AGENTS.md");
         let section = guide.split("## The person").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or_default();
