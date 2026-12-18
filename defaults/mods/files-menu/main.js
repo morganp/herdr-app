@@ -1,4 +1,4 @@
-// Right-click menu for the Files panel: Open, Open With (native apps), Reveal, Copy path.
+// Right-click menu for the Files panel (and a terminal link's Open With, props.openWith): Open, Open With (native apps), Reveal, Copy path.
 // A remote file opens through the remote-files mount (edits save back in place). Builds without it fall back to
 // a copy in a local cache made with `hc exec --on <machine> cat`; that copy is not sent back.
 import { View, div } from "gpui-kit";
@@ -55,6 +55,8 @@ export default class FilesMenu extends View {
     this.input.on("change", (_e, cx) => { this.filter = this.input.value().toLowerCase(); this.at = 0; this.scroll.scroll_to_item(0); cx.notify(); });
     this.input.on("submit", (_e, cx) => { const a = this.matches()[this.at]; if (a) this.run(`app-${a}`, () => openFile(props(), a), cx); });
     this.handle = cx.focus_handle();
+    // A link's "Open With…" in the terminal menu starts on the app list.
+    if (props()?.openWith) { this.with = true; this.loadApps(cx); this.input.focus(); cx.timer.after(300, () => this.input.focus()); }
   }
 
   // Listed on the first Open With, not on every right-click.
@@ -95,7 +97,7 @@ export default class FilesMenu extends View {
           cx.notify();
         })
         .child(h_flex().id("fm-back").h(30).px(8).flex_none().items_center().rounded(7).text_color(t.muted).hover(s => s.bg(t.hover))
-          .on_click((_e, cx) => { this.with = false; cx.notify(); }).child("← Open With"))
+          .on_click((_e, cx) => { if (p.openWith) closeOverlay(p.overlay); else { this.with = false; cx.notify(); } }).child("← Open With"))
         .child(Input.new(this.input).h(30).px(8).flex_none().rounded(7).border_1().border_color(t.input).bg(t.background).text_color(t.foreground))
         .child(sep())
         .child(v_flex().id("fm-apps").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)

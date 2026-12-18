@@ -100,6 +100,13 @@ impl LinkCache {
     }
 }
 
+/// A link under a right-click: its text for "Copy link", and what the system
+/// can open (a URL or a local path), when it can.
+pub struct MenuLink {
+    pub text: String,
+    pub open: Option<String>,
+}
+
 pub enum TerminalEvent {
     Peek(String),
     Link(links::Click),
@@ -109,8 +116,9 @@ pub enum TerminalEvent {
     ScrollChanged,
     /// The program ended.
     Ended,
-    /// Right-click where the program doesn't take the mouse: the pane menu.
-    ContextMenu(Point<Pixels>),
+    /// Right-click where the program doesn't take the mouse: the pane menu,
+    /// with the link under the pointer, if any.
+    ContextMenu(Point<Pixels>, Option<MenuLink>),
     /// Something the person asked for failed: an error toast.
     Notice { title: String, body: String },
 }
@@ -1408,6 +1416,22 @@ impl TerminalView {
             }));
         }
         None
+    }
+
+    /// The link under a window position as text, for "Copy link". Terminal
+    /// peeks have no text. On WSL only links already checked are found.
+    fn link_text_at(&self, pos: Point<Pixels>) -> Option<MenuLink> {
+        let remote = self.address.contains('/');
+        let found = if remote || crate::wsl::active().is_none() {
+            self.link_at_with(pos, |path| Some(links::resolve(path, self.cwd.as_deref(), remote)))
+        } else {
+            let resolved = self.link_cache.resolved.as_ref()?;
+            self.link_at_with(pos, |path| resolved.get(path).cloned())
+        };
+        match found?.0 {
+            LinkTarget::External(click) => Some(MenuLink { text: click.text()?, open: click.openable() }),
+            LinkTarget::Terminal(_) => None,
+        }
     }
 
     fn clear_link_query(&mut self) {
@@ -3420,7 +3444,8 @@ impl Render for TerminalView {
                 if this.right_click_to_program && this.takes_mouse(ev.modifiers) {
                     this.mouse(GHOSTTY_MOUSE_ACTION_PRESS, Some(ev.button), ev.position, ev.modifiers);
                 } else {
-                    cx.emit(TerminalEvent::ContextMenu(ev.position));
+                    let link = this.link_text_at(ev.position);
+                    cx.emit(TerminalEvent::ContextMenu(ev.position, link));
                 }
             }))
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, ev: &MouseDownEvent, _, _cx| {

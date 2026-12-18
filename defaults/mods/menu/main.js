@@ -1,11 +1,12 @@
 // Context menus (Herdr's items). Opened as a popup with
 // props { tab: "pane" | "tab" | "space" | "global", target }.
 // ↑/↓ move, Enter runs, Esc closes. An item is [label, command, args];
-// a command "worktree" opens the worktree dialog instead.
+// a command "worktree" opens the worktree dialog instead; "open-link", "open-with"
+// and "copy-link" act on a terminal link.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, notify } from "herdr";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -19,6 +20,14 @@ async function checkout(folder, on) {
   const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: folder, on });
   if (top.code !== 0 || common.code !== 0) return null;
   return common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
+}
+
+// A link's URL or path, in the system's own opener.
+async function openLink(target) {
+  const platform = window()?.platform;
+  const r = await exec(...(platform === "macos" ? ["open", [target]] : platform === "windows" ? ["explorer.exe", [target]] : ["xdg-open", [target]])).catch((e) => ({ code: 1, stderr: String(e.message ?? e) }));
+  // explorer.exe reports 1 on success.
+  if (r.code !== 0 && platform !== "windows") notify({ title: "Cannot open link", body: r.stderr || "open failed", level: "error" });
 }
 
 function items(p, git) {
@@ -36,6 +45,8 @@ function items(p, git) {
       // no pane to split, zoom or close: its pane is the block's id.
       const inTab = panes().some((pane) => pane.pane === tg.pane);
       return [
+        ...(tg.open ? [["Open", "open-link", { target: tg.open }], ["Open With…", "open-with", { target: tg.open }]] : []),
+        ...(tg.link ? [["Copy link", "copy-link", { text: tg.link }]] : []),
         ...(inTab
           ? [
               ["Rename", "pane.rename", { pane: tg.pane }],
@@ -81,7 +92,7 @@ function items(p, git) {
 }
 
 function menuIcon(command, args) {
-  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
+  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "copy-link" ? "files" : command === "open-link" || command === "open-with" ? "globe" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
 
@@ -161,6 +172,9 @@ export default class Menu extends View {
     if (!it) return;
     closeOverlay(props()?.overlay);
     if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
+    else if (it[1] === "open-link") openLink(it[2].target);
+    else if (it[1] === "open-with") openOverlay({ mod: "files-menu", kind: "popup", width: 240, height: 380, props: { path: it[2].target, name: it[2].target, openWith: true } });
+    else if (it[1] === "copy-link") cx.write_to_clipboard(it[2].text);
     else run(it[1], it[2]);
   }
 
@@ -186,7 +200,7 @@ export default class Menu extends View {
       .children(
         list.map((it, i) =>
           v_flex()
-            .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme")), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+            .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme") || (i > 0 && list[i - 1][1] === "copy-link")), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
             .child(h_flex()
             .id(`mi-${i}`)
             .h(31)

@@ -363,6 +363,25 @@ pub struct Click {
     pub native: Option<Target>,
 }
 
+impl Click {
+    /// The link as text for the clipboard: a URL, or a file's path.
+    pub fn text(&self) -> Option<String> {
+        if let Some(raw) = self.handlers.iter().find_map(|(_, link)| link["raw"].as_str()) {
+            return Some(raw.to_owned());
+        }
+        self.openable()
+    }
+
+    /// What the system can open: the URL, or the file's path on this machine.
+    /// None for a link only a mod handles, and for files on another machine.
+    pub fn openable(&self) -> Option<String> {
+        match self.native.as_ref()? {
+            Target::Url(url) => Some(url.clone()),
+            Target::File(path) => path.to_str().map(str::to_owned),
+        }
+    }
+}
+
 impl Resolved {
     pub fn click(self, active: &Handlers) -> Option<Click> {
         let Self { raw, spelling_end, remote, native, guest, guest_file } = self;
@@ -519,6 +538,19 @@ fn open_system(arg: &std::ffi::OsStr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_text_is_the_url_or_path_to_copy() {
+        let url = Click { handlers: vec![], native: Some(Target::Url("https://example.com/a?b=1".into())) };
+        assert_eq!(url.text().as_deref(), Some("https://example.com/a?b=1"));
+        let file = Click { handlers: vec![], native: Some(Target::File(PathBuf::from("/tmp/a.txt"))) };
+        assert_eq!(file.text().as_deref(), Some("/tmp/a.txt"));
+        let handled = Click { handlers: vec![("viewer".into(), json!({"kind":"file", "raw":"src/a.rs:3"}))], native: None };
+        assert_eq!(handled.text().as_deref(), Some("src/a.rs:3"));
+        assert_eq!(handled.openable(), None);
+        assert_eq!(file.openable().as_deref(), Some("/tmp/a.txt"));
+        assert_eq!(Click { handlers: vec![], native: None }.text(), None);
+    }
 
     #[test]
     fn guest_file_urls_convert_decoded_paths_before_opening() {
