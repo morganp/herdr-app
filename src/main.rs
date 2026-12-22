@@ -10,6 +10,7 @@ mod bench;
 mod browser_state;
 mod commands;
 mod control;
+mod cursor_click;
 mod core_bin;
 mod files;
 mod hc;

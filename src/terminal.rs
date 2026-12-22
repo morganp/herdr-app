@@ -207,6 +207,9 @@ pub struct TerminalView {
     pub lost: bool,
     /// A left-button selection drag is in progress.
     selecting: bool,
+    /// The held press may move the program's cursor without Option/Alt: the
+    /// pane already had the keyboard and there was no selection to dismiss.
+    plain_click_moves: bool,
     /// That drag began with Shift+click on a selection: it moves the selection's end.
     extending: bool,
     published_selection: Option<vt::SelectionPositions>,
@@ -416,6 +419,7 @@ impl TerminalView {
             ended: None,
             lost: false,
             selecting: false,
+            plain_click_moves: false,
             extending: false,
             published_selection: None,
             scrollbar_grab: None,
@@ -1366,6 +1370,42 @@ impl TerminalView {
         // Unpressed pointer motion keeps the normal output pacing.
         self.send_pointer_input(&g, &bytes, action != GHOSTTY_MOUSE_ACTION_MOTION || button.is_some());
         true
+    }
+
+    /// A click that selected nothing: arrow keys take the program's cursor to
+    /// the clicked cell (see `cursor_click`). Full-screen programs need
+    /// Option/Alt, as arrows may scroll them instead.
+    fn click_to_cursor(&mut self, pos: Point<Pixels>, mods: Modifiers) {
+        let plain = self.plain_click_moves && !self.grid.borrow().vt.alt_screen();
+        if !(mods.alt || plain) || mods.shift || mods.control || mods.platform || self.selection().is_some() {
+            return;
+        }
+        let out = {
+            let mut g = self.grid.borrow_mut();
+            let Some(cursor) = g.vt.viewport_cursor() else { return };
+            let ((mut x, y), size) = mouse_at(&g, pos);
+            let row = (y / size.3) as u16;
+            if crate::settings::get().terminal_rtl
+                && let Some(cells) = g.vt.viewport_row(row)
+            {
+                x = bidi_shift_x(&cells, x, size.2, false);
+            }
+            let target = ((x / size.2) as u16, row);
+            let Some((vertical, horizontal)) = crate::cursor_click::arrows(|y| g.vt.viewport_row(y), cursor, target) else { return };
+            let mut out = Vec::new();
+            for (steps, back, forward) in [
+                (vertical, GHOSTTY_KEY_ARROW_UP, GHOSTTY_KEY_ARROW_DOWN),
+                (horizontal, GHOSTTY_KEY_ARROW_LEFT, GHOSTTY_KEY_ARROW_RIGHT),
+            ] {
+                for _ in 0..steps.unsigned_abs() {
+                    out.extend(g.vt.encode_key(if steps < 0 { back } else { forward }, 0, 0, None, None));
+                }
+            }
+            out
+        };
+        if !out.is_empty() {
+            self.send(&out);
+        }
     }
 
     /// The pointer is over the pane: pressing or letting go of the link key redraws it.
@@ -3406,6 +3446,8 @@ impl Render for TerminalView {
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                // Read first: this click focuses the pane and clears any selection.
+                this.plain_click_moves = !ev.first_mouse && this.focus.is_focused(window) && this.selection().is_none();
                 this.focus.focus(window, cx);
                 this.grid.borrow().request_fit();
                 cx.notify();
@@ -3551,6 +3593,9 @@ impl Render for TerminalView {
                                     if this.selecting && ev.button == MouseButton::Left {
                                         this.selection_scroll = None;
                                         this.finish_selection(Some(ev.position), cx);
+                                        if ev.click_count == 1 {
+                                            this.click_to_cursor(ev.position, ev.modifiers);
+                                        }
                                         cx.stop_propagation();
                                     }
                                 });

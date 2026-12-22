@@ -1132,6 +1132,14 @@ impl Vt {
         self.cell_position(&reference).expect("cursor is in the screen")
     }
 
+    /// The cursor's (column, row) on screen; None while scrolled away from it.
+    pub fn viewport_cursor(&self) -> Option<(u16, u16)> {
+        let at = self.cursor_position();
+        let offset = if self.alt_screen() { 0 } else { self.scrollbar().offset };
+        let row = (at.row as u64).checked_sub(offset)?;
+        (row < self.rows as u64).then_some((at.col, row as u16))
+    }
+
     fn cell_position(&self, reference: &GhosttyGridRef) -> Option<CellPosition> {
         let mut point = GhosttyPointCoordinate::default();
         (unsafe { ghostty_terminal_point_from_grid_ref(self.term, reference, GHOSTTY_POINT_TAG_SCREEN, &mut point) } == GHOSTTY_SUCCESS)

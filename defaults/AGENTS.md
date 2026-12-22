@@ -952,6 +952,11 @@ The main ones:
   (hold Shift to select text instead). A drag stays with the terminal where it
   started, including its release outside the pane; other panes don't receive it.
   Shift+click with a selection moves its end to the clicked cell, keeping its start.
+  A click moves the program's cursor there by sending arrow keys, in shells and agent
+  prompts that don't take the mouse. It works along the cursor's line, and between the
+  lines of a `>`, `❯` or `›` prompt with no blank line between. The click that focuses
+  a terminal or dismisses a selection doesn't move it. Full-screen programs need
+  Option+click (Alt+click).
   Terminals display Kitty graphics, including Unicode placeholder images used by
   programs such as yazi; partial images and scrolling follow the placeholder cells.
 - Agents: `agent.next`, `agent.prev`, `agent.select {index}`, `agent.focus {terminal}`.
